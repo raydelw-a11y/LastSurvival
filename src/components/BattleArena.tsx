@@ -588,6 +588,9 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     produces: SurvivorType;
     on: boolean;
     level: number;
+    /** Its troops alive right now, and what the Barracks is doing (shown in the panel). */
+    squad: number;
+    state: 'on' | 'off' | 'wait' | 'full';
   }>(null);
   const barracksMenuRef = useRef<string | null>(null);
   const [showControlsHint, setShowControlsHint] = useState<boolean>(true);
@@ -2156,7 +2159,30 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     const b = findBarracks(id);
     if (!b) return;
     barracksMenuRef.current = b.id;
-    setBarracksMenu({ id: b.id, produces: b.produces ?? BARRACKS_UNITS[0], on: b.prodOn !== false, level: b.level });
+    let squad = 0;
+    for (const o of simRef.current.units) {
+      if (o.homeId === b.id && o.team === 'survivor' && o.hp > 0 && o.state !== 'dying' && o.state !== 'corpse') squad++;
+    }
+    const next = {
+      id: b.id,
+      produces: b.produces ?? BARRACKS_UNITS[0],
+      on: b.prodOn !== false,
+      level: b.level,
+      squad,
+      state: b.prodOn === false ? ('off' as const) : b.prodState ?? ('on' as const),
+    };
+    // (called every few frames while the panel is open: only re-render when something changed)
+    setBarracksMenu((prev) =>
+      prev &&
+      prev.id === next.id &&
+      prev.produces === next.produces &&
+      prev.on === next.on &&
+      prev.level === next.level &&
+      prev.squad === next.squad &&
+      prev.state === next.state
+        ? prev
+        : next
+    );
   };
   /** Panel: the open Barracks trains another troop from now on (training starts over). */
   const setBarracksTroop = (troop: SurvivorType) => {
@@ -2761,8 +2787,9 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         }
 
         // The sell tag hides by itself after a few seconds
-        if (barracksMenuRef.current && (sim.phase !== 'combat' || !findBarracks(barracksMenuRef.current))) {
-          closeBarracksMenu();
+        if (barracksMenuRef.current) {
+          if (sim.phase !== 'combat' || !findBarracks(barracksMenuRef.current)) closeBarracksMenu();
+          else openBarracksMenu(barracksMenuRef.current); // keeps its squad count / status live
         }
         if (sim.sellTarget) {
           sim.sellTarget.timer -= dt;
@@ -3492,6 +3519,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
           // It waits (trained troop held at the door) while its squad is full or courage is short
           if (sim.phase === 'combat') {
             const count = sim.units.length; // troops pushed below are not barracks: skip them
+            const relievedIds: string[] = [];
             for (let bi = 0; bi < count; bi++) {
               const b = sim.units[bi];
               if (b.subType !== 'barracks' || b.team !== 'survivor') continue;
@@ -3510,16 +3538,43 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
               b.prodState = 'on';
               if (b.prodTimer < trainTime) continue;
               let squad = 0;
+              // Oldest troop of another kind (on foot): the one relieved when the squad is full
+              let relieved: InternalUnit | null = null;
               for (const o of sim.units) {
-                if (o.homeId === b.id && o.team === 'survivor' && o.hp > 0 && o.state !== 'dying' && o.state !== 'corpse') squad++;
+                if (o.homeId !== b.id || o.team !== 'survivor' || o.hp <= 0) continue;
+                if (o.state === 'dying' || o.state === 'corpse' || relievedIds.includes(o.id)) continue;
+                squad++;
+                if (!relieved && o.subType !== troop && !o.inTowerId && !o.towerTargetId) relieved = o;
               }
-              if (squad >= BARRACKS.maxTroops) {
+              // Squad full of the chosen troop already: nothing to do until one falls
+              if (squad >= BARRACKS.maxTroops && !relieved) {
                 b.prodState = 'full';
                 continue;
               }
               if (sim.courage < tcfg.cost) {
                 b.prodState = 'wait';
                 continue;
+              }
+              if (squad >= BARRACKS.maxTroops && relieved) {
+                // The player changed the troop with a full squad: the new one takes over from an
+                // old one, so the choice always shows on the field
+                relievedIds.push(relieved.id);
+                addFloatingText('RELEVO', relieved.x, relieved.y, 30, '#a8a29e');
+                for (let k = 0; k < 6; k++) {
+                  const ang = Math.random() * Math.PI * 2;
+                  sim.particles.push({
+                    x: relieved.x,
+                    y: relieved.y,
+                    z: 8,
+                    vx: Math.cos(ang) * (14 + Math.random() * 18),
+                    vy: Math.sin(ang) * 6,
+                    vz: 16 + Math.random() * 22,
+                    color: '#a8a29e',
+                    size: 2,
+                    life: 0.3 + Math.random() * 0.2,
+                    maxLife: 0.5,
+                  });
+                }
               }
               b.prodTimer = 0;
               b.prodProgress = 0;
@@ -3531,6 +3586,10 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                 b
               );
               addFloatingText(`-${tcfg.cost}`, b.x, b.y, 40, '#7dd3fc');
+            }
+            if (relievedIds.length > 0) {
+              if (sim.selectedUnitId && relievedIds.includes(sim.selectedUnitId)) sim.selectedUnitId = null;
+              sim.units = sim.units.filter((o) => !relievedIds.includes(o.id));
             }
           }
 
@@ -5604,8 +5663,31 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
               );
             })}
           </div>
-          <div className="mt-1 text-[6.5px] font-bold text-zinc-400 text-center leading-none">
-            Entrena sola · hasta {BARRACKS.maxTroops} tropas vivas · gasta coraje al salir cada una
+          <div className="mt-1 flex items-center justify-between gap-2 text-[7px] font-bold leading-none">
+            <span className="text-zinc-300 whitespace-nowrap">
+              Tropas {barracksMenu.squad}/{BARRACKS.maxTroops}
+            </span>
+            <span
+              className={`whitespace-nowrap ${
+                barracksMenu.state === 'off'
+                  ? 'text-red-300'
+                  : barracksMenu.state === 'wait'
+                  ? 'text-amber-300'
+                  : barracksMenu.state === 'full'
+                  ? 'text-sky-300'
+                  : 'text-lime-300'
+              }`}
+            >
+              {barracksMenu.state === 'off'
+                ? 'Apagado: no entrena ni gasta'
+                : barracksMenu.state === 'wait'
+                ? 'Esperando coraje 💧'
+                : barracksMenu.state === 'full'
+                ? 'Escuadrón completo'
+                : barracksMenu.squad >= BARRACKS.maxTroops
+                ? 'Relevando por la tropa elegida'
+                : 'Entrenando'}
+            </span>
           </div>
         </div>
       )}
