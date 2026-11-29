@@ -165,6 +165,10 @@ const KITE_RATIO = 0.55;
 const SIEGE_LEASH = 430;
 /** SIEGE: defenders react to zombies within this distance of themselves. */
 const SIEGE_AGGRO = 250;
+/** SIEGE: melee defenders leave their post to charge an enemy that attacks from range within this distance. */
+const SIEGE_CHARGE = 420;
+/** SIEGE: ...unless another zombie is already this close to them (they fight that one first). */
+const SIEGE_CHARGE_BUSY = 46;
 /** Depth counts 1.5x in every "how far is it" test of the 2.5D ground. */
 const DEPTH_W = 1.5;
 /** Sell tag that floats above a tapped fixed structure (world px). */
@@ -3869,6 +3873,11 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
               // SIEGE: the nearest zombie that is already on the bus (worth crossing over for)
               let busBiter: InternalUnit | null = null;
               let biterDist = Infinity;
+              // SIEGE: the nearest zombie that attacks from range (melee defenders charge it)
+              let shooter: InternalUnit | null = null;
+              let shooterDist = Infinity;
+              const hunts =
+                siege && !u.isRanged && !SURVIVOR_CONFIGS[u.subType as SurvivorType]?.isSupport;
               for (const other of sim.units) {
                 if (
                   other.team === 'zombie' &&
@@ -3892,6 +3901,10 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                   if (siege && raw < biterDist && busGap(other.x, other.y).d <= 60) {
                     biterDist = raw;
                     busBiter = other;
+                  }
+                  if (hunts && other.spitsAcid && raw < shooterDist) {
+                    shooterDist = raw;
+                    shooter = other;
                   }
                 }
               }
@@ -4180,8 +4193,13 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                 } else if (siege) {
                   // SIEGE: fight what comes close (or what is on the bus), otherwise hold the post
                   u.state = 'march';
-                  const prey: InternalUnit | null =
-                    closestZ && bestDist < SIEGE_AGGRO ? closestZ : busBiter;
+                  // A melee defender does not wait for an enemy that shoots from afar: it goes for it
+                  const charge = !!shooter && shooterDist < SIEGE_CHARGE && bestDist > SIEGE_CHARGE_BUSY;
+                  const prey: InternalUnit | null = charge
+                    ? shooter
+                    : closestZ && bestDist < SIEGE_AGGRO
+                      ? closestZ
+                      : busBiter;
                   const fromBus = (px: number, py: number) =>
                     Math.hypot(px - BUS_CX, (py - BUS_CY) * DEPTH_W);
                   let gx = 0;
