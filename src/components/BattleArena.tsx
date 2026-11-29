@@ -173,6 +173,8 @@ type SellRef = { kind: 'unit' | 'wall'; id: string; anchorId?: string };
 /** Shooter in a watchtower gets this much extra range. */
 const TOWER_RANGE_BONUS = 1.35;
 
+/** SIEGE: a press on the joystick zone moves the hero once it slides `slop` px; lifted before that it is a tap shot, and held still for `holdMs` it is a held shot. */
+const JOY_PENDING = { slop: 9, holdMs: 170 };
 /** On-screen joystick radius (logical px) for moving the hero. */
 const JOY_RADIUS = 34;
 const HERO_WEAPON_KEY = 'ls_hero_weapon_v1';
@@ -648,6 +650,8 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     minimapPointer: null as number | null,
     // HERO (fully manual): joystick, fire pointers, weapon state & projectiles
     heroJoy: { active: false, pointerId: -1, ox: 0, oy: 0, dx: 0, dy: 0 },
+    // SIEGE: a press on the joystick zone that is not yet a drag (move) nor a tap / hold (shoot)
+    heroJoyPending: null as null | { pointerId: number; at: number; sx: number; sy: number; x: number; y: number },
     // Right-half pointers → press start time (hold = fire, quick tap = reload)
     heroFirePointers: new Map<number, number>(),
     heroTapAttack: false,
@@ -1998,6 +2002,13 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       jumpCameraToMinimap(coords.sx, coords.sy);
       return;
     }
+    const pend = sim.heroJoyPending;
+    if (pend && pend.pointerId === e.pointerId) {
+      // SIEGE: the finger slid, so this press is the joystick (anchored where it went down)
+      if (Math.hypot(coords.sx - pend.sx, coords.sy - pend.sy) < JOY_PENDING.slop) return;
+      sim.heroJoyPending = null;
+      sim.heroJoy = { active: true, pointerId: e.pointerId, ox: pend.sx, oy: pend.sy, dx: 0, dy: 0 };
+    }
     const joy = sim.heroJoy;
     if (joy.active && joy.pointerId === e.pointerId) {
       let dx = (coords.sx - joy.ox) / JOY_RADIUS;
@@ -2039,6 +2050,12 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         sim.sellTarget = { kind: st.kind, id: st.id, anchorId: st.anchorId, timer: SELL_TAG.seconds };
       }
     }
+    const pend = sim.heroJoyPending;
+    if (pend && pend.pointerId === e.pointerId) {
+      // SIEGE: lifted without sliding = a tap on the joystick zone, which shoots there
+      sim.heroJoyPending = null;
+      if (e.type !== 'pointercancel' && heroAlive()) heroFirePress(e.pointerId, pend.x, pend.y);
+    }
     const pressedAt = sim.heroFirePointers.get(e.pointerId);
     if (pressedAt !== undefined) {
       sim.heroFirePointers.delete(e.pointerId);
@@ -2059,6 +2076,22 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       sim.camX = clampCam(sim.camX + delta * 0.6);
     }
     sim.camManualTimer = 3.5;
+  };
+
+  /** A finger went down to shoot at the world point (x, y): one shot per tap, holding keeps firing. */
+  const heroFirePress = (pointerId: number, x: number, y: number) => {
+    const sim = simRef.current;
+    sim.heroFirePointers.set(pointerId, performance.now());
+    sim.heroAimPoint = { x, y };
+    const hw = HERO_WEAPONS[sim.heroWeapon];
+    if (hw.magSize > 0 && sim.heroAmmo[hw.id] <= 0 && sim.heroReload <= 0) {
+      requestHeroReload(); // empty magazine: the tap reloads
+    } else if (sim.heroReload > 0 && !(hw.reloadPerShell && sim.heroAmmo[hw.id] > 0)) {
+      // Reloading: ignore the tap (it must not fire by itself when the reload ends)
+    } else {
+      sim.heroFireLock = false; // a fresh press after reloading
+      sim.heroTapAttack = true; // every tap fires one shot; holding keeps firing
+    }
   };
 
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -2149,20 +2182,23 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       setWeaponMenu(null);
       // Joystick only on the far-left 40% and only if no finger is already moving the hero:
       // while retreating, a second touch anywhere (even behind / diagonal) always shoots
-      if (!sim.heroJoy.active && coords.sx < LOGICAL_WIDTH * 0.4) {
-        sim.heroJoy = { active: true, pointerId: e.pointerId, ox: coords.sx, oy: coords.sy, dx: 0, dy: 0 };
-      } else {
-        sim.heroFirePointers.set(e.pointerId, performance.now());
-        sim.heroAimPoint = { x: coords.x, y: coords.y };
-        const hw = HERO_WEAPONS[sim.heroWeapon];
-        if (hw.magSize > 0 && sim.heroAmmo[hw.id] <= 0 && sim.heroReload <= 0) {
-          requestHeroReload(); // empty magazine: the tap reloads
-        } else if (sim.heroReload > 0 && !(hw.reloadPerShell && sim.heroAmmo[hw.id] > 0)) {
-          // Reloading: ignore the tap (it must not fire by itself when the reload ends)
+      if (!sim.heroJoy.active && !sim.heroJoyPending && coords.sx < LOGICAL_WIDTH * 0.4) {
+        if (siege) {
+          // SIEGE: infected come from the left too, so this zone also shoots. Sliding the finger
+          // moves the hero; a tap or a still hold shoots where it touched (decided on move / up / step)
+          sim.heroJoyPending = {
+            pointerId: e.pointerId,
+            at: performance.now(),
+            sx: coords.sx,
+            sy: coords.sy,
+            x: coords.x,
+            y: coords.y,
+          };
         } else {
-          sim.heroFireLock = false; // a fresh press after reloading
-          sim.heroTapAttack = true; // every tap fires one shot; holding keeps firing
+          sim.heroJoy = { active: true, pointerId: e.pointerId, ox: coords.sx, oy: coords.sy, dx: 0, dy: 0 };
         }
+      } else {
+        heroFirePress(e.pointerId, coords.x, coords.y);
       }
       capture();
       return;
@@ -3483,6 +3519,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                 if (u.isHero) {
                   sim.heroRespawnTimer = HERO_RESPAWN_SECONDS;
                   sim.heroJoy = { active: false, pointerId: -1, ox: 0, oy: 0, dx: 0, dy: 0 };
+                  sim.heroJoyPending = null;
                   addFloatingText('¡HÉROE CAÍDO!', u.x, u.y, 30, '#ef4444', true);
                 }
                 if (u.infectedZombieType) {
@@ -3641,6 +3678,12 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
 
             // HERO: does nothing on its own — moved by the joystick / WASD, attacks only on command
             if (u.isHero) {
+              // SIEGE: a finger resting still on the joystick zone becomes a held shot
+              const pend = sim.heroJoyPending;
+              if (pend && performance.now() - pend.at >= JOY_PENDING.holdMs) {
+                sim.heroJoyPending = null;
+                heroFirePress(pend.pointerId, pend.x, pend.y);
+              }
               const joy = sim.heroJoy;
               let mx = joy.active ? joy.dx : 0;
               let my = joy.active ? joy.dy : 0;
@@ -5444,8 +5487,9 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       {showControlsHint && battleResult === 'none' && !paused && (
         <div className="absolute top-[26%] inset-x-0 z-20 flex justify-between px-[16%] pointer-events-none">
           <div className="px-2.5 py-1.5 rounded-lg bg-black/70 border border-yellow-400/70 text-[10px] font-bold text-yellow-100 text-center leading-tight">
-            🕹️ Mantén aquí
-            <br />y arrastra para moverte
+            🕹️ {siege ? 'Arrastra aquí para moverte' : 'Mantén aquí'}
+            <br />
+            {siege ? 'Toca o mantén quieto para disparar' : 'y arrastra para moverte'}
           </div>
           <div className="px-2.5 py-1.5 rounded-lg bg-black/70 border border-yellow-400/70 text-[10px] font-bold text-yellow-100 text-center leading-tight">
             👉 Toca o mantén donde quieras disparar
