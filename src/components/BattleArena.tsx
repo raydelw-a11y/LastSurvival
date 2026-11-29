@@ -135,6 +135,8 @@ interface InternalUnit extends RenderUnit {
   guardY?: number;
   /** SIEGE: seconds spent standing at its post with nothing to fight. */
   guardIdle?: number;
+  /** Ranged zombie: it is standing still, firing at something in its range. */
+  spitting?: boolean;
   barricadeMultiplier: number;
   /** Dinosaurs: a melee hit also wounds whoever stands this close to the target. */
   cleaveRadius?: number;
@@ -165,8 +167,11 @@ const KITE_RATIO = 0.55;
 const SIEGE_LEASH = 430;
 /** SIEGE: defenders react to zombies within this distance of themselves. */
 const SIEGE_AGGRO = 250;
-/** SIEGE: melee defenders leave their post to charge an enemy that attacks from range within this distance. */
-const SIEGE_CHARGE = 420;
+/**
+ * SIEGE: melee defenders leave their post (and the leash) to charge an enemy that attacks from
+ * range, as soon as it is firing or it is this close to the leash...
+ */
+const SIEGE_CHARGE_MARGIN = 150;
 /** SIEGE: ...unless another zombie is already this close to them (they fight that one first). */
 const SIEGE_CHARGE_BUSY = 46;
 /** Depth counts 1.5x in every "how far is it" test of the 2.5D ground. */
@@ -2456,6 +2461,19 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         }
         return;
       }
+      // THROWN weapons fired from the keyboard (J / K: no touched spot to throw at) pick their own
+      // target, so with nothing in throwing range they are kept instead of wasted on empty ground
+      if (w.projectile === 'grenade' && !sim.heroAimPoint) {
+        const wallInReach = !siege && sim.barricadeHp > 0 && sim.barricadeX - u.x <= w.range + 10;
+        if (!heroAim(u, w.range, true).target && !wallInReach) {
+          sim.heroCd = 0.12;
+          if (sim.heroDryFireCd <= 0) {
+            sim.heroDryFireCd = 1.4;
+            addFloatingText('SIN ENEMIGOS A TIRO', u.x, u.y, 40, '#fbbf24', true);
+          }
+          return;
+        }
+      }
       u.state = 'attack';
       u.attackProgress = 0;
       sim.heroCd = w.cooldown;
@@ -3902,11 +3920,27 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                     biterDist = raw;
                     busBiter = other;
                   }
-                  if (hunts && other.spitsAcid && raw < shooterDist) {
+                  if (
+                    hunts &&
+                    other.spitsAcid &&
+                    raw < shooterDist &&
+                    (other.spitting ||
+                      Math.hypot(other.x - BUS_CX, (other.y - BUS_CY) * DEPTH_W) <=
+                        SIEGE_LEASH + SIEGE_CHARGE_MARGIN)
+                  ) {
                     shooterDist = raw;
                     shooter = other;
                   }
                 }
+              }
+
+              // SIEGE: a melee defender does not wait for an enemy that shoots from afar. Unless it
+              // already has a zombie on top of it, that shooter is its target, however far it stands
+              const charge: boolean =
+                !!shooter && (bestDist > SIEGE_CHARGE_BUSY || !!(closestZ as InternalUnit | null)?.spitsAcid);
+              if (charge) {
+                closestZ = shooter;
+                bestDist = shooterDist;
               }
 
               const distToBarricade = sim.barricadeX - u.x;
@@ -4193,13 +4227,8 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                 } else if (siege) {
                   // SIEGE: fight what comes close (or what is on the bus), otherwise hold the post
                   u.state = 'march';
-                  // A melee defender does not wait for an enemy that shoots from afar: it goes for it
-                  const charge = !!shooter && shooterDist < SIEGE_CHARGE && bestDist > SIEGE_CHARGE_BUSY;
-                  const prey: InternalUnit | null = charge
-                    ? shooter
-                    : closestZ && bestDist < SIEGE_AGGRO
-                      ? closestZ
-                      : busBiter;
+                  const prey: InternalUnit | null =
+                    closestZ && (charge || bestDist < SIEGE_AGGRO) ? closestZ : busBiter;
                   const fromBus = (px: number, py: number) =>
                     Math.hypot(px - BUS_CX, (py - BUS_CY) * DEPTH_W);
                   let gx = 0;
@@ -4254,8 +4283,8 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                   if (gx !== 0 || gy !== 0) {
                     const nx = u.x + gx * u.speed * dt;
                     const ny = u.y + gy * u.speed * spdY * dt;
-                    // Never chases far from the bus it is defending
-                    if (fromBus(nx, ny) <= SIEGE_LEASH || fromBus(nx, ny) <= fromBus(u.x, u.y)) {
+                    // Never chases far from the bus it is defending (except to reach a shooter)
+                    if (charge || fromBus(nx, ny) <= SIEGE_LEASH || fromBus(nx, ny) <= fromBus(u.x, u.y)) {
                       u.x = nx;
                       u.y = ny;
                     } else {
@@ -4352,7 +4381,8 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                 const busInRange = gap
                   ? gap.d <= u.attackRange * 0.8
                   : u.x <= sim.busX + 148 + u.attackRange * 0.8;
-                if (targetInRange || busInRange) {
+                u.spitting = !!(targetInRange || busInRange);
+                if (u.spitting) {
                   u.facing = gap
                     ? (targetInRange && closestS ? closestS.x : gap.px) >= u.x
                       ? 1
