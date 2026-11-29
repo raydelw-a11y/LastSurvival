@@ -35,6 +35,10 @@ export interface RenderUnit {
   isGhost?: boolean;
   /** Watchtower: a shooter is inside (green lamp) or it is still empty (blinking red). */
   occupied?: boolean;
+  /** Barracks: training progress of the current troop (0..1). */
+  prodProgress?: number;
+  /** Barracks: training, switched off, waiting for courage, or its squad is full. */
+  prodState?: 'on' | 'off' | 'wait' | 'full';
   /** The player's manual hero (drawn with a "TÚ" marker). */
   isHero?: boolean;
   /** Hero: weapon currently held (art + pose are swapped live). */
@@ -213,6 +217,10 @@ const RANGED_SURVIVORS = new Set<string>([
   'turret',
   'drone',
   'tesla',
+  'soldier',
+  'sapper',
+  'gunner',
+  'marksman',
 ]);
 
 /** Height of the Tesla Coil tip above the ground (arc origin), in unit-local pixels. */
@@ -451,6 +459,112 @@ function renderWatchtowerRig(ctx: CanvasRenderingContext2D, unit: RenderUnit, ti
     on ? '#ffffff' : undefined,
     1
   );
+}
+
+/**
+ * Barracks: an olive-drab army hut with a canvas roof, a flag and a status lamp over the door
+ * (green = training, amber = waiting for courage, blue = squad full, dark red = switched off).
+ * The bar under the roof fills while the next troop is trained.
+ */
+function renderBarracksRig(ctx: CanvasRenderingContext2D, unit: RenderUnit, time: number, flash: boolean) {
+  const wall = flash ? '#ffffff' : '#5b6b33';
+  const wallHi = flash ? '#ffffff' : '#7f9248';
+  const wallDk = '#2f3a18';
+  const roof = flash ? '#ffffff' : '#3f4d22';
+  const state = unit.prodState ?? 'on';
+  const lit = state !== 'off';
+
+  // Flag pole behind the hut + waving flag
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = 2.2;
+  ctx.beginPath();
+  ctx.moveTo(-19, -20);
+  ctx.lineTo(-19, -47);
+  ctx.stroke();
+  ctx.strokeStyle = '#a8a29e';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  const wave = Math.sin(time * 5 + unit.x * 0.05) * 1.6;
+  inkedShape(ctx, flash ? '#ffffff' : lit ? '#b91c1c' : '#57534e', 1.2, () => {
+    ctx.moveTo(-19, -47);
+    ctx.quadraticCurveTo(-13, -48.5 + wave, -8, -45.5 - wave * 0.5);
+    ctx.lineTo(-8, -40.5 - wave * 0.5);
+    ctx.quadraticCurveTo(-13, -43.5 + wave, -19, -41.5);
+  });
+
+  // Plank walls
+  inkedRoundRect(ctx, -23, -21, 46, 22, 2.5, wall, wallHi, wallDk, 1.6);
+  ctx.strokeStyle = 'rgba(18, 16, 20, 0.35)';
+  ctx.lineWidth = 0.8;
+  ctx.beginPath();
+  for (let px = -15; px <= 15; px += 7.5) {
+    ctx.moveTo(px, -19);
+    ctx.lineTo(px, -1);
+  }
+  ctx.stroke();
+
+  // Arched canvas roof + camo patches
+  inkedShape(ctx, roof, 1.6, () => {
+    ctx.moveTo(-26, -19);
+    ctx.quadraticCurveTo(0, -42, 26, -19);
+    ctx.lineTo(26, -16.5);
+    ctx.lineTo(-26, -16.5);
+  });
+  if (!flash) {
+    ctx.fillStyle = '#566a2c';
+    ctx.beginPath();
+    ctx.ellipse(-9, -25, 6, 2.6, -0.35, 0, Math.PI * 2);
+    ctx.ellipse(11, -24, 5, 2.2, 0.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#2c3718';
+    ctx.beginPath();
+    ctx.ellipse(1, -29, 4.5, 2, 0.1, 0, Math.PI * 2);
+    ctx.fill();
+    // White army star
+    ctx.fillStyle = '#f5f5f4';
+    ctx.beginPath();
+    for (let i = 0; i < 10; i++) {
+      const r = i % 2 === 0 ? 3.1 : 1.3;
+      const a = -Math.PI / 2 + (i * Math.PI) / 5;
+      ctx.lineTo(1 + Math.cos(a) * r, -22.5 + Math.sin(a) * r);
+    }
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // Window (lit while the Barracks is on) + door on the side the troops walk out of
+  inkedRoundRect(ctx, -17, -14.5, 10, 7, 1.2, flash ? '#ffffff' : lit ? '#fde68a' : '#334155', lit ? '#fffbeb' : undefined, undefined, 1.2);
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(-12, -14.5);
+  ctx.lineTo(-12, -7.5);
+  ctx.stroke();
+  inkedRoundRect(ctx, 7, -16, 11, 17, 1.4, flash ? '#ffffff' : '#1c1917', '#44403c', undefined, 1.4);
+  inkedCircle(ctx, 9.6, -7.5, 0.9, '#fbbf24', undefined, 0.6);
+
+  // Status lamp over the door
+  const blink = Math.sin(time * 8) > 0;
+  const lamp =
+    state === 'off'
+      ? '#7f1d1d'
+      : state === 'wait'
+      ? blink
+        ? '#fbbf24'
+        : '#57534e'
+      : state === 'full'
+      ? '#38bdf8'
+      : '#4ade80';
+  inkedCircle(ctx, 12.5, -19, 2, lamp, state === 'off' ? undefined : '#ffffff', 1);
+
+  // Training bar under the roof edge (hidden on the placement preview)
+  if (!unit.isGhost && state !== 'off') {
+    const p = Math.max(0, Math.min(1, unit.prodProgress ?? 0));
+    ctx.fillStyle = INK;
+    ctx.fillRect(-18, -5.2, 22, 3.4);
+    ctx.fillStyle = state === 'wait' ? '#fbbf24' : state === 'full' ? '#38bdf8' : '#a3e635';
+    ctx.fillRect(-17.2, -4.4, 20.4 * p, 1.8);
+  }
 }
 
 /** Jagged electric bolt between two points; regenerated every frame so it flickers. */
@@ -1691,6 +1805,8 @@ export function renderUnitSprite(
     renderTeslaRig(ctx, unit, time, flash);
   } else if (unit.subType === 'watchtower') {
     renderWatchtowerRig(ctx, unit, time, flash);
+  } else if (unit.subType === 'barracks') {
+    renderBarracksRig(ctx, unit, time, flash);
   } else if (unit.subType === 'zombie_dog') {
     renderZombieDogRig(ctx, unit, flash);
   } else if (unit.subType === 'flyer') {
@@ -1994,6 +2110,8 @@ export function renderUnitSprite(
       ? 62
       : unit.subType === 'watchtower'
       ? 44
+      : unit.subType === 'barracks'
+      ? 52
       : unit.subType === 'hero'
       ? 54
       : unit.subType === 'turret'
@@ -2432,6 +2550,8 @@ export function renderCharacterPreview(
       ? 0.48
       : subType === 'zombie_rex'
       ? 0.42
+      : subType === 'barracks'
+      ? 0.6
       : 1;
   if (dinoFit !== 1) {
     ctx.translate(isZombie ? -4 : 4, 0);

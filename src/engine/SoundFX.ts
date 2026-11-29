@@ -434,6 +434,7 @@ class SoundSystem {
         this.burst(ctx, out, t + 0.012, { type: 'bandpass', freq: 650, q: 0.9, vol: 0.35, decay: 0.18 });
         break;
       }
+      case 'sapper': // sawn-off pump shotgun
       case 'policeman': {
         // Pump-action riot shotgun: bright boom followed by the iconic "chk-chk" rack
         if (!this.allow(unit, 0.09, ctx)) return;
@@ -455,6 +456,7 @@ class SoundSystem {
         if (Math.random() < 0.6) this.brass(ctx, out, t + 0.22, 0.035);
         break;
       }
+      case 'marksman':
       case 'sniper': {
         // .338 Magnum: supersonic snap, heavy boom, long echo rolling back, bolt cycling
         if (!this.allow(unit, 0.15, ctx)) return;
@@ -468,6 +470,7 @@ class SoundSystem {
         this.mechClick(ctx, out, t + 0.92, 1700, 0.22);
         break;
       }
+      case 'gunner': // light machine gun bursts
       case 'turret': {
         // Rotary gatling: tight punchy rounds over a whining spin-motor
         if (!this.allow(unit, 0.06, ctx)) return;

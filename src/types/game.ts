@@ -14,6 +14,12 @@ export type SurvivorType =
   | 'tesla'
   | 'barricade'
   | 'watchtower'
+  | 'barracks'
+  | 'soldier'
+  | 'guard'
+  | 'sapper'
+  | 'gunner'
+  | 'marksman'
   | 'raptor'
   | 'trike'
   | 'rex'
@@ -74,6 +80,12 @@ export interface SurvivorConfig {
   isBarrier?: boolean;
   /** Watchtower: the nearest walking ranged unit climbs in and fires from it. */
   isTower?: boolean;
+  /** Barracks: trains troops by itself and sends them out for courage (see BARRACKS). */
+  isBarracks?: boolean;
+  /** Barracks troop: never a deck card, it only comes out of a Barracks. */
+  barracksUnit?: boolean;
+  /** Barracks troop: seconds the Barracks takes to train one. */
+  trainTime?: number;
   /** The player's own hero: fully manual, never deployed from the deck. */
   isHero?: boolean;
   /** Dinosaurs: a melee hit also wounds the other zombies this close to the target (60% damage). */
@@ -480,10 +492,19 @@ export const SURVIVOR_ORDER: SurvivorType[] = [
   'tesla',
   'barricade',
   'watchtower',
+  'barracks',
   'raptor',
   'trike',
   'rex',
 ];
+
+/** Troops a Barracks can train, cheapest first (the first one is its default). */
+export const BARRACKS_UNITS: SurvivorType[] = ['soldier', 'guard', 'sapper', 'gunner', 'marksman'];
+
+export const BARRACKS = {
+  /** Troops of one Barracks alive at the same time; it waits while it is at the cap. */
+  maxTroops: 5,
+};
 
 /** The active squad has no size cap: any number of unlocked units can be equipped. */
 export const MAX_EQUIPPED_DECK = SURVIVOR_ORDER.length;
@@ -504,6 +525,12 @@ export const SHORT_UNIT_NAMES: Record<SurvivorType, string> = {
   tesla: 'Tesla',
   barricade: 'Barricada',
   watchtower: 'Torre',
+  barracks: 'Barracón',
+  soldier: 'Soldado',
+  guard: 'Escudero',
+  sapper: 'Zapador',
+  gunner: 'Ametrallador',
+  marksman: 'Tirador',
   raptor: 'Raptor',
   trike: 'Tricerátops',
   rex: 'T-Rex',
@@ -914,6 +941,155 @@ export const SURVIVOR_CONFIGS: Record<SurvivorType, SurvivorConfig> = {
       'Torre que instalas donde quieras. Aparece vacía: la unidad a distancia más cercana sube y dispara desde arriba con +35% de alcance, a salvo de los golpes.',
     quotes: [],
     hotkey: 'V',
+  },
+  barracks: {
+    id: 'barracks',
+    name: 'Barracón Militar',
+    roleTitle: 'Cuartel de Tropas',
+    unlockLevel: 3,
+    cost: 30,
+    prepTime: 22.0,
+    baseHp: 260,
+    baseDamage: 0,
+    fortune: 0,
+    speed: 0,
+    attackRange: 0,
+    attackCooldown: 1,
+    isRanged: false,
+    knockback: 0,
+    meleeResist: 0.2,
+    isStationary: true,
+    placeable: true,
+    isSupport: true,
+    isBarracks: true,
+    description:
+      'Cuartel que instalas donde quieras y entrena tropas militares por sí solo. Tócalo para elegir qué tropa produce (Soldado por defecto) o para apagarlo. Cada tropa gasta coraje al salir (de 1 💧 en adelante) y es más débil que tus unidades; hasta 5 vivas por barracón. Mejóralo para subir el nivel de sus tropas.',
+    quotes: [],
+    hotkey: 'B',
+  },
+  // ---- BARRACKS TROOPS: cheap and plentiful, weaker and softer-hitting than any deck unit ----
+  soldier: {
+    id: 'soldier',
+    name: 'Soldado Raso',
+    roleTitle: 'Fusilero',
+    unlockLevel: 1,
+    cost: 1,
+    prepTime: 0,
+    trainTime: 6,
+    baseHp: 26,
+    baseDamage: 5,
+    fortune: 10,
+    speed: 34,
+    attackRange: 118,
+    attackCooldown: 0.7,
+    isRanged: true,
+    pellets: 1,
+    magSize: 8,
+    reloadTime: 1.9,
+    knockback: 4,
+    barracksUnit: true,
+    infectedZombieType: 'walker',
+    description: 'Fusilero recluta: dispara tiro a tiro. La tropa más barata del barracón.',
+    quotes: ['¡Señor, sí, señor!', '¡A la orden!'],
+    hotkey: '',
+  },
+  guard: {
+    id: 'guard',
+    name: 'Escudero',
+    roleTitle: 'Antidisturbios',
+    unlockLevel: 1,
+    cost: 2,
+    prepTime: 0,
+    trainTime: 8,
+    baseHp: 40,
+    baseDamage: 7,
+    fortune: 10,
+    speed: 40,
+    attackRange: 21,
+    attackCooldown: 0.9,
+    isRanged: false,
+    knockback: 10,
+    meleeResist: 0.3,
+    barracksUnit: true,
+    infectedZombieType: 'walker',
+    description: 'Cuerpo a cuerpo con porra y escudo: aguanta mordiscos (30% menos daño) y frena a los zombis.',
+    quotes: ['¡Formación!', '¡Escudos arriba!'],
+    hotkey: '',
+  },
+  sapper: {
+    id: 'sapper',
+    name: 'Zapador',
+    roleTitle: 'Escopeta de Asalto',
+    unlockLevel: 1,
+    cost: 3,
+    prepTime: 0,
+    trainTime: 9,
+    baseHp: 30,
+    baseDamage: 4, // x3 perdigones
+    fortune: 10,
+    speed: 30,
+    attackRange: 100,
+    attackCooldown: 1.4,
+    isRanged: true,
+    pellets: 3,
+    magSize: 2,
+    reloadTime: 2.0,
+    knockback: 12,
+    barracksUnit: true,
+    infectedZombieType: 'walker',
+    description: 'Escopeta recortada de 3 perdigones: abre hueco a corta distancia.',
+    quotes: ['¡Abriendo paso!', '¡Despejado!'],
+    hotkey: '',
+  },
+  gunner: {
+    id: 'gunner',
+    name: 'Ametrallador',
+    roleTitle: 'Fuego de Supresión',
+    unlockLevel: 1,
+    cost: 4,
+    prepTime: 0,
+    trainTime: 11,
+    baseHp: 32,
+    baseDamage: 3,
+    fortune: 10,
+    speed: 24,
+    attackRange: 125,
+    attackCooldown: 0.2,
+    isRanged: true,
+    pellets: 1,
+    magSize: 24,
+    reloadTime: 2.8,
+    knockback: 3,
+    barracksUnit: true,
+    infectedZombieType: 'walker',
+    description: 'Ametralladora ligera: ráfagas largas de poco daño por bala.',
+    quotes: ['¡Fuego de cobertura!', '¡Cinta puesta!'],
+    hotkey: '',
+  },
+  marksman: {
+    id: 'marksman',
+    name: 'Tirador',
+    roleTitle: 'Tirador Selecto',
+    unlockLevel: 1,
+    cost: 5,
+    prepTime: 0,
+    trainTime: 13,
+    baseHp: 24,
+    baseDamage: 34,
+    fortune: 15,
+    speed: 24,
+    attackRange: 230,
+    attackCooldown: 2.4,
+    isRanged: true,
+    pellets: 1,
+    magSize: 3,
+    reloadTime: 2.6,
+    knockback: 10,
+    barracksUnit: true,
+    infectedZombieType: 'walker',
+    description: 'Fusil de precisión: un disparo lento y fuerte desde lejos. La tropa más cara.',
+    quotes: ['Blanco a la vista.', 'Corrigiendo viento.'],
+    hotkey: '',
   },
   raptor: {
     id: 'raptor',

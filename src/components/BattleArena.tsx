@@ -9,6 +9,8 @@ import {
   PlayerProgress,
   SHORT_TACTICAL_NAMES,
   SHORT_UNIT_NAMES,
+  BARRACKS,
+  BARRACKS_UNITS,
   SURVIVOR_CONFIGS,
   SURVIVOR_ORDER,
   SurvivorType,
@@ -137,6 +139,14 @@ interface InternalUnit extends RenderUnit {
   guardIdle?: number;
   /** Ranged zombie: it is standing still, firing at something in its range. */
   spitting?: boolean;
+  /** Barracks: the troop it is training (BARRACKS_UNITS[0] by default). */
+  produces?: SurvivorType;
+  /** Barracks: switched on (training) or off by the player. */
+  prodOn?: boolean;
+  /** Barracks: seconds of training done on the current troop. */
+  prodTimer?: number;
+  /** Barracks troop: id of the Barracks that trained it (counts toward its cap). */
+  homeId?: string;
   barricadeMultiplier: number;
   /** Dinosaurs: a melee hit also wounds whoever stands this close to the target. */
   cleaveRadius?: number;
@@ -256,6 +266,12 @@ const INITIAL_UNIT_COOLDOWNS: Record<SurvivorType, number> = {
   tesla: 0,
   barricade: 0,
   watchtower: 0,
+  barracks: 0,
+  soldier: 0,
+  guard: 0,
+  sapper: 0,
+  gunner: 0,
+  marksman: 0,
   raptor: 0,
   trike: 0,
   rex: 0,
@@ -566,6 +582,14 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
   });
   const [heroRespawnIn, setHeroRespawnIn] = useState<number>(0);
   const [weaponMenu, setWeaponMenu] = useState<HeroWeaponCategory | null>(null);
+  // BARRACKS panel: open on the Barracks the player tapped (what it trains, on / off)
+  const [barracksMenu, setBarracksMenu] = useState<null | {
+    id: string;
+    produces: SurvivorType;
+    on: boolean;
+    level: number;
+  }>(null);
+  const barracksMenuRef = useRef<string | null>(null);
   const [showControlsHint, setShowControlsHint] = useState<boolean>(true);
   const lastWeaponByCat = useRef<Record<HeroWeaponCategory, HeroWeaponType>>({
     melee: HERO_WEAPONS[loadHeroWeapon()].category === 'melee' ? loadHeroWeapon() : 'sword',
@@ -1250,14 +1274,29 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
   }, []);
 
   const deploySurvivor = useCallback(
-    (type: SurvivorType, freeInitial = false, customX?: number, customY?: number) => {
+    (
+      type: SurvivorType,
+      freeInitial = false,
+      customX?: number,
+      customY?: number,
+      /** The Barracks that trained this troop: it walks out of its door, not out of the bus. */
+      trainedBy?: InternalUnit
+    ) => {
       const sim = simRef.current;
       if (sim.phase !== 'combat' || pausedRef.current) return;
       const cfg = SURVIVOR_CONFIGS[type];
-      if (!freeInitial && sim.commanderLevel < cfg.unlockLevel) return;
-      if (!freeInitial && (sim.courage < cfg.cost || sim.unitCooldowns[type] > 0)) return;
+      if (trainedBy) {
+        if (sim.courage < cfg.cost) return;
+        sim.courage -= cfg.cost;
+        setCourage(Math.floor(sim.courage));
+        soundFX.playUnitSpawn();
+      } else if (cfg.barracksUnit && !freeInitial) {
+        return; // troops only come out of a Barracks
+      }
+      if (!freeInitial && !trainedBy && sim.commanderLevel < cfg.unlockLevel) return;
+      if (!freeInitial && !trainedBy && (sim.courage < cfg.cost || sim.unitCooldowns[type] > 0)) return;
 
-      if (!freeInitial) {
+      if (!freeInitial && !trainedBy) {
         sim.courage -= cfg.cost;
         sim.unitCooldowns[type] = cfg.prepTime;
         sim.doorOpenTimer = 0.45;
@@ -1268,7 +1307,8 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       }
 
       const liveProgress = liveBridgeRef.current.progress;
-      const actualLevel = liveProgress.unitLevels[type] || 1;
+      // A troop is as good as the Barracks that trained it
+      const actualLevel = trainedBy ? trainedBy.level : liveProgress.unitLevels[type] || 1;
       const masteryMult = sim.commanderLevel >= MASTERY_LEVEL ? 1.1 : 1.0;
       const statMult = (1 + (actualLevel - 1) * 0.14) * masteryMult;
       const hp = Math.round(cfg.baseHp * statMult);
@@ -1353,6 +1393,11 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         vz: freeInitial ? 0 : 18,
         guardX: post?.x,
         guardY: post?.y,
+        homeId: trainedBy?.id,
+        produces: cfg.isBarracks ? BARRACKS_UNITS[0] : undefined,
+        prodOn: cfg.isBarracks ? true : undefined,
+        // The first troop is half trained when the Barracks is installed
+        prodTimer: cfg.isBarracks ? (SURVIVOR_CONFIGS[BARRACKS_UNITS[0]].trainTime ?? 6) * 0.5 : undefined,
         hp,
         ghostHp: hp,
         maxHp: hp,
@@ -1394,7 +1439,13 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         whiteFlashTimer: 0,
         isLucky,
         isPlayerControlled: false,
-        facing: post && post.x < spawnX ? -1 : 1,
+        facing: trainedBy
+          ? trainedBy.facing
+          : cfg.isBarracks
+            ? (awayFromBus(spawnX) as 1 | -1) // its door looks away from the bus
+            : post && post.x < spawnX
+              ? -1
+              : 1,
         firstHitReady: !!cfg.firstHitCritMultiplier,
         quoteText: quote,
         quoteTimer: quote ? 2.1 : 0,
@@ -1407,7 +1458,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
           u.state !== 'dying' &&
           u.id === sim.selectedUnitId
       );
-      if (!hasAliveControlled && !cfg.isStationary) {
+      if (!hasAliveControlled && !cfg.isStationary && !trainedBy) {
         sim.units.forEach((u) => (u.isPlayerControlled = false));
         newUnit.isPlayerControlled = true;
         sim.selectedUnitId = newUnit.id;
@@ -1435,7 +1486,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       if (cfg.placeable && !freeInitial) {
         // Install effect: dust ring + sparks where the structure lands
         addFloatingText(
-          cfg.isTower ? '¡TORRE LISTA!' : '¡INSTALADA!',
+          cfg.isTower ? '¡TORRE LISTA!' : cfg.isBarracks ? '¡BARRACÓN LISTO!' : '¡INSTALADA!',
           spawnX,
           spawnY,
           26,
@@ -1877,8 +1928,9 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     for (const u of sim.units) {
       if (u.team !== 'survivor' || !u.isStationary || u.hp <= 0) continue;
       if (u.state === 'dying' || u.state === 'corpse') continue;
-      const tall = SURVIVOR_CONFIGS[u.subType as SurvivorType]?.isTower ? 50 : 32;
-      if (Math.abs(wx - u.x) > 16 * TAP || wy < u.y - tall || wy > u.y + 8 * TAP) continue;
+      const ucfg = SURVIVOR_CONFIGS[u.subType as SurvivorType];
+      const tall = ucfg?.isTower ? 50 : ucfg?.isBarracks ? 38 : 32;
+      if (Math.abs(wx - u.x) > (ucfg?.isBarracks ? 26 : 16) * TAP || wy < u.y - tall || wy > u.y + 8 * TAP) continue;
       const d = Math.hypot(wx - u.x, wy - (u.y - tall / 2));
       if (d < bestD) {
         bestD = d;
@@ -1908,7 +1960,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       if (!u || u.hp <= 0 || u.state === 'dying' || u.state === 'corpse') return null;
       const cfg = SURVIVOR_CONFIGS[u.subType as SurvivorType];
       if (!cfg) return null;
-      const tall = cfg.isTower ? 50 : 32;
+      const tall = cfg.isTower ? 50 : cfg.isBarracks ? 44 : 32;
       return {
         x: u.x,
         y: Math.max(minY, u.y - tall - 14 * TAP),
@@ -2057,6 +2109,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         Math.hypot(up.sx - st.sx, up.sy - st.sy) <= 12
       ) {
         sim.sellTarget = { kind: st.kind, id: st.id, anchorId: st.anchorId, timer: SELL_TAG.seconds };
+        if (st.kind === 'unit') openBarracksMenu(st.id);
       }
     }
     const pend = sim.heroJoyPending;
@@ -2085,6 +2138,46 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       sim.camX = clampCam(sim.camX + delta * 0.6);
     }
     sim.camManualTimer = 3.5;
+  };
+
+  /** A living Barracks by id (null once it was sold or destroyed). */
+  const findBarracks = (id: string | null) => {
+    if (!id) return null;
+    const b = simRef.current.units.find((u) => u.id === id);
+    return b && b.subType === 'barracks' && b.hp > 0 && b.state !== 'dying' && b.state !== 'corpse' ? b : null;
+  };
+  const closeBarracksMenu = () => {
+    if (!barracksMenuRef.current) return;
+    barracksMenuRef.current = null;
+    setBarracksMenu(null);
+  };
+  /** Shows the panel of the Barracks with that id (nothing happens for any other structure). */
+  const openBarracksMenu = (id: string) => {
+    const b = findBarracks(id);
+    if (!b) return;
+    barracksMenuRef.current = b.id;
+    setBarracksMenu({ id: b.id, produces: b.produces ?? BARRACKS_UNITS[0], on: b.prodOn !== false, level: b.level });
+  };
+  /** Panel: the open Barracks trains another troop from now on (training starts over). */
+  const setBarracksTroop = (troop: SurvivorType) => {
+    const b = findBarracks(barracksMenuRef.current);
+    if (!b) return closeBarracksMenu();
+    if (b.produces !== troop) {
+      b.produces = troop;
+      b.prodTimer = 0;
+      soundFX.playUnitSpawn();
+      addFloatingText(`▶ ${SHORT_UNIT_NAMES[troop].toUpperCase()}`, b.x, b.y, 44, '#bef264', true);
+    }
+    openBarracksMenu(b.id);
+  };
+  /** Panel: switches the open Barracks on / off (off = it trains nothing and spends nothing). */
+  const toggleBarracksPower = () => {
+    const b = findBarracks(barracksMenuRef.current);
+    if (!b) return closeBarracksMenu();
+    b.prodOn = b.prodOn === false;
+    soundFX.playUnitSpawn();
+    addFloatingText(b.prodOn ? 'ENCENDIDO' : 'APAGADO', b.x, b.y, 44, b.prodOn ? '#4ade80' : '#f87171', true);
+    openBarracksMenu(b.id);
   };
 
   /** A finger went down to shoot at the world point (x, y): one shot per tap, holding keeps firing. */
@@ -2177,6 +2270,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       }
       sim.sellTarget = null; // tapping anywhere else hides the tag
     }
+    closeBarracksMenu(); // (a tap on the Barracks itself opens it again on release)
     // SELL, step 1: remember a tap that starts on a fixed structure (the tag shows on release)
     {
       const struct = sim.phase === 'combat' ? findStructureAt(coords.x, coords.y) : null;
@@ -2667,6 +2761,9 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         }
 
         // The sell tag hides by itself after a few seconds
+        if (barracksMenuRef.current && (sim.phase !== 'combat' || !findBarracks(barracksMenuRef.current))) {
+          closeBarracksMenu();
+        }
         if (sim.sellTarget) {
           sim.sellTarget.timer -= dt;
           if (sim.sellTarget.timer <= 0 || sim.phase !== 'combat') sim.sellTarget = null;
@@ -3388,6 +3485,52 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
               best.towerTargetId = tower.id;
               tower.occupantId = best.id;
               addFloatingText('¡A LA TORRE!', best.x, best.y, 24, '#fde047');
+            }
+          }
+
+          // BARRACKS: each one trains the troop the player chose and sends it out for courage.
+          // It waits (trained troop held at the door) while its squad is full or courage is short
+          if (sim.phase === 'combat') {
+            const count = sim.units.length; // troops pushed below are not barracks: skip them
+            for (let bi = 0; bi < count; bi++) {
+              const b = sim.units[bi];
+              if (b.subType !== 'barracks' || b.team !== 'survivor') continue;
+              if (b.hp <= 0 || b.state === 'dying' || b.state === 'corpse') continue;
+              const troop = b.produces ?? BARRACKS_UNITS[0];
+              const tcfg = SURVIVOR_CONFIGS[troop];
+              const trainTime = tcfg.trainTime ?? 6;
+              if (b.prodOn === false) {
+                b.prodState = 'off';
+                b.prodTimer = 0;
+                b.prodProgress = 0;
+                continue;
+              }
+              b.prodTimer = Math.min(trainTime, (b.prodTimer ?? 0) + dt);
+              b.prodProgress = b.prodTimer / trainTime;
+              b.prodState = 'on';
+              if (b.prodTimer < trainTime) continue;
+              let squad = 0;
+              for (const o of sim.units) {
+                if (o.homeId === b.id && o.team === 'survivor' && o.hp > 0 && o.state !== 'dying' && o.state !== 'corpse') squad++;
+              }
+              if (squad >= BARRACKS.maxTroops) {
+                b.prodState = 'full';
+                continue;
+              }
+              if (sim.courage < tcfg.cost) {
+                b.prodState = 'wait';
+                continue;
+              }
+              b.prodTimer = 0;
+              b.prodProgress = 0;
+              deploySurvivor(
+                troop,
+                false,
+                clampN(b.x + b.facing * 20, 14, WORLD_WIDTH - 14),
+                clampN(b.y + 5, ROAD_Y_MIN + 2, ROAD_Y_MAX),
+                b
+              );
+              addFloatingText(`-${tcfg.cost}`, b.x, b.y, 40, '#7dd3fc');
             }
           }
 
@@ -5398,6 +5541,72 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
           }`}
         >
           🧭 ASEDIO 360°
+        </div>
+      )}
+
+      {/* BARRACKS PANEL: which troop it trains + on / off (opens by tapping the Barracks) */}
+      {barracksMenu && battleResult === 'none' && !paused && (
+        <div
+          className="absolute top-[52px] left-1/2 -translate-x-1/2 z-30 p-1.5 rounded-lg bg-zinc-950/95 border border-lime-500/70 shadow-xl select-none"
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <div className="flex items-center gap-1.5 mb-1">
+            <span className="text-[9px] font-extrabold uppercase tracking-wide text-lime-300 whitespace-nowrap">
+              🪖 Barracón Nv.{barracksMenu.level}
+            </span>
+            <button
+              type="button"
+              onClick={toggleBarracksPower}
+              title={barracksMenu.on ? 'Apagar: deja de entrenar y de gastar coraje' : 'Encender: vuelve a entrenar tropas'}
+              className={`ml-auto px-2 py-0.5 rounded border text-[8px] font-extrabold cursor-pointer whitespace-nowrap ${
+                barracksMenu.on
+                  ? 'bg-emerald-700 border-emerald-300 text-white'
+                  : 'bg-red-900 border-red-400 text-red-100'
+              }`}
+            >
+              {barracksMenu.on ? '⏻ ENCENDIDO' : '⏻ APAGADO'}
+            </button>
+            <button
+              type="button"
+              onClick={closeBarracksMenu}
+              title="Cerrar"
+              className="w-5 h-5 rounded border border-zinc-600 bg-zinc-800 text-[9px] font-bold text-zinc-200 cursor-pointer leading-none"
+            >
+              ✕
+            </button>
+          </div>
+          <div className="flex gap-1">
+            {BARRACKS_UNITS.map((t) => {
+              const tcfg = SURVIVOR_CONFIGS[t];
+              const picked = barracksMenu.produces === t;
+              return (
+                <button
+                  key={t}
+                  type="button"
+                  onClick={() => setBarracksTroop(t)}
+                  title={`${tcfg.name}: ${tcfg.description}`}
+                  className={`relative w-[50px] h-[58px] rounded border flex flex-col items-center justify-end cursor-pointer overflow-hidden ${
+                    picked
+                      ? 'bg-lime-950 border-lime-300 ring-2 ring-lime-400/60'
+                      : 'bg-zinc-900 border-zinc-700 hover:border-lime-400'
+                  } ${barracksMenu.on ? '' : 'opacity-60'}`}
+                >
+                  <div className="absolute inset-x-0 top-0 bottom-[18px] flex items-center justify-center pointer-events-none">
+                    <CanvasUnitPortrait type={t} active={true} />
+                  </div>
+                  <span className="z-10 text-[6.5px] font-bold text-zinc-100 leading-none truncate max-w-[48px]">
+                    {SHORT_UNIT_NAMES[t]}
+                  </span>
+                  <span className="z-10 text-[7px] font-extrabold text-sky-300 leading-tight">
+                    💧{tcfg.cost} · {tcfg.trainTime}s
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          <div className="mt-1 text-[6.5px] font-bold text-zinc-400 text-center leading-none">
+            Entrena sola · hasta {BARRACKS.maxTroops} tropas vivas · gasta coraje al salir cada una
+          </div>
         </div>
       )}
 

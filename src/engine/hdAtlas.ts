@@ -385,12 +385,151 @@ export function getUnitAtlas(subType: SurvivorType | ZombieType): UnitPartAtlas 
       break;
     }
 
+    // ==================== BARRACKS TROOPS (army olive drab) ====================
+    case 'soldier': {
+      skinColor = '#e9b48a';
+      shirtColor = '#556b2f';
+      pantColor = '#3f4f24';
+      bootColor = '#1c1917';
+      scale = 0.95;
+      inkedRoundRect(hctx, 7, 7.8, 10.4, 10.2, 4.2, skinColor, '#fed7aa', '#c98a5b');
+      drawHumanEyes(hctx, 10, 12.6, false);
+      // Steel pot helmet + chin strap
+      inkedRoundRect(hctx, 5.6, 3.8, 13.2, 6.4, 3.2, '#4d5d2a', '#7a8f45', '#2f3a18');
+      hctx.fillStyle = '#1c1917';
+      hctx.fillRect(8.2, 10, 1.1, 6.6);
+      // Field jacket + webbing belt and ammo pouches
+      inkedRoundRect(tctx, 6.5, 4.5, 11, 13.5, 3.2, '#556b2f', '#7a8f45', '#33401a');
+      inkedRoundRect(tctx, 6.6, 12.2, 10.8, 2.4, 1, '#3b2f1e', '#6b5a3a');
+      inkedRoundRect(tctx, 8, 13.4, 3, 3.2, 0.8, '#4a3b25');
+      inkedRoundRect(tctx, 13, 13.4, 3, 3.2, 0.8, '#4a3b25');
+      // Service rifle: wooden stock, black receiver, thin barrel
+      inkedRoundRect(wctx, 2.5, 9.2, 9, 3.6, 1.3, '#6b4423', '#9a6a3a');
+      inkedRoundRect(wctx, 10.5, 8.2, 11, 3.4, 1, '#27272a', '#71717a', '#09090b');
+      inkedRoundRect(wctx, 21, 8.8, 9.5, 1.9, 0.8, '#3f3f46', '#a1a1aa');
+      inkedRoundRect(wctx, 14.5, 11.2, 2.6, 4.6, 0.8, '#18181b');
+      break;
+    }
+
+    case 'guard': {
+      skinColor = '#dba57c';
+      shirtColor = '#374151';
+      pantColor = '#1f2937';
+      bootColor = '#09090b';
+      scale = 0.99;
+      widthFactor = 1.1;
+      inkedRoundRect(hctx, 6.6, 7.4, 11.2, 10.8, 4.4, skinColor, '#fed7aa', '#b98258');
+      // Riot helmet with a clear face shield
+      inkedRoundRect(hctx, 5.4, 3.4, 13.4, 7, 3.4, '#374151', '#6b7280', '#111827');
+      inkedRoundRect(hctx, 9.2, 8.6, 9.4, 6.4, 2, 'rgba(186, 230, 253, 0.55)', 'rgba(255,255,255,0.7)', undefined, 1.1);
+      // Padded vest with an olive unit patch
+      inkedRoundRect(tctx, 5.6, 4.2, 12.8, 14, 3.4, '#374151', '#6b7280', '#111827');
+      inkedRoundRect(tctx, 7, 6, 10, 7.5, 2, '#4b5563', '#9ca3af', '#1f2937');
+      inkedRoundRect(tctx, 13, 6.8, 3.2, 2.4, 0.6, '#65a30d');
+      // Baton behind a rectangular riot shield
+      inkedRoundRect(wctx, 3, 9, 15, 2.6, 1.1, '#18181b', '#52525b');
+      inkedRoundRect(wctx, 17.5, 1.5, 8.5, 17, 2.2, '#64748b', '#cbd5e1', '#334155');
+      inkedRoundRect(wctx, 19.4, 4, 4.6, 3.4, 0.8, 'rgba(186, 230, 253, 0.8)');
+      break;
+    }
+
+    case 'sapper': {
+      skinColor = '#c98f66';
+      shirtColor = '#a3875a';
+      pantColor = '#6b5a3a';
+      bootColor = '#292524';
+      scale = 0.96;
+      inkedRoundRect(hctx, 7, 7.8, 10.4, 10.2, 4.2, skinColor, '#f0c9a6', '#a56f49');
+      drawHumanEyes(hctx, 10, 12.6, true, '#f59e0b'); // amber blast goggles
+      // Desert helmet + goggle strap
+      inkedRoundRect(hctx, 5.8, 3.8, 12.8, 6.2, 3.2, '#b59a66', '#dcc693', '#7c6a43');
+      hctx.fillStyle = '#292524';
+      hctx.fillRect(6.4, 9.2, 4, 1.1);
+      // Khaki shirt + shell bandolier across the chest
+      inkedRoundRect(tctx, 6.5, 4.5, 11, 13.5, 3.2, '#a3875a', '#cdb489', '#6b5a3a');
+      tctx.save();
+      tctx.translate(12, 11);
+      tctx.rotate(-0.6);
+      inkedRoundRect(tctx, -7, -1.4, 14, 2.8, 1, '#3b2f1e', '#6b5a3a', undefined, 1.1);
+      tctx.fillStyle = '#dc2626';
+      for (let i = -5; i <= 4; i += 3) tctx.fillRect(i, -0.9, 1.6, 1.8);
+      tctx.restore();
+      // Sawn-off pump shotgun
+      inkedRoundRect(wctx, 3, 9, 8.5, 4.2, 1.4, '#6b4423', '#9a6a3a');
+      inkedRoundRect(wctx, 10.5, 7.6, 13.5, 3.6, 1.1, '#3f3f46', '#a1a1aa', '#18181b');
+      inkedRoundRect(wctx, 13.5, 10.9, 6.5, 2.6, 1, '#78350f', '#b45309');
+      break;
+    }
+
+    case 'gunner': {
+      skinColor = '#b5794f';
+      shirtColor = '#4d5d2a';
+      pantColor = '#374220';
+      bootColor = '#1c1917';
+      scale = 1.03;
+      widthFactor = 1.12;
+      inkedRoundRect(hctx, 6.6, 7.6, 11.2, 10.6, 4.4, skinColor, '#e0a77c', '#8d5a36');
+      drawHumanEyes(hctx, 10.2, 12.4, true);
+      // Maroon beret + cap badge, cigar stub
+      inkedRoundRect(hctx, 5.2, 4.2, 12.6, 4.8, 2.4, '#7f1d1d', '#b91c1c', '#450a0a');
+      inkedCircle(hctx, 14.6, 6.2, 1.3, '#fbbf24');
+      hctx.fillStyle = '#78350f';
+      hctx.fillRect(16.6, 15.4, 3.4, 1.3);
+      // Sleeveless vest + crossed brass ammo belt
+      inkedRoundRect(tctx, 5.6, 4.2, 12.8, 14, 3.4, '#4d5d2a', '#7a8f45', '#2f3a18');
+      tctx.save();
+      tctx.translate(12, 10.5);
+      tctx.rotate(0.62);
+      inkedRoundRect(tctx, -7.5, -1.5, 15, 3, 1, '#a16207', '#fde047', undefined, 1.1);
+      tctx.restore();
+      // Light machine gun: stock, boxy receiver with drum, long barrel + bipod
+      inkedRoundRect(wctx, 1.5, 9, 8, 4, 1.4, '#3f3f46', '#71717a');
+      inkedRoundRect(wctx, 9, 7.2, 12, 5, 1.2, '#27272a', '#71717a', '#09090b');
+      inkedRoundRect(wctx, 11.5, 11.6, 6.5, 5.6, 1.6, '#4d5d2a', '#7a8f45', '#2f3a18');
+      inkedRoundRect(wctx, 20.5, 8.4, 11.5, 2.4, 0.9, '#3f3f46', '#a1a1aa');
+      inkedRoundRect(wctx, 27, 10.4, 1.6, 5, 0.6, '#52525b');
+      break;
+    }
+
+    case 'marksman': {
+      skinColor = '#f0c39c';
+      shirtColor = '#3f4f24';
+      pantColor = '#2c3a1a';
+      bootColor = '#1c1917';
+      scale = 0.94;
+      widthFactor = 0.94;
+      inkedRoundRect(hctx, 7.2, 7.8, 10, 10, 4.2, skinColor, '#ffedd5', '#cf9b72');
+      drawHumanEyes(hctx, 10.2, 12.6, true);
+      // Face paint stripe + wide boonie hat with leaf scrim
+      hctx.fillStyle = 'rgba(39, 54, 21, 0.75)';
+      hctx.fillRect(8.4, 13.8, 8, 1.3);
+      inkedRoundRect(hctx, 3.6, 7.2, 17, 2.4, 1.2, '#3f4f24', '#65803a', '#243016');
+      inkedRoundRect(hctx, 6.8, 3.6, 10.6, 4.4, 2.2, '#4d5d2a', '#7a8f45', '#2f3a18');
+      hctx.fillStyle = '#8a9a4a';
+      hctx.fillRect(8.2, 4.4, 2, 1.4);
+      hctx.fillRect(13.2, 5.2, 2.2, 1.4);
+      // Ghillie smock: ragged camo strips
+      inkedRoundRect(tctx, 6.6, 4.5, 10.8, 13.6, 3.2, '#3f4f24', '#65803a', '#243016');
+      tctx.fillStyle = '#8a9a4a';
+      tctx.fillRect(8, 6.5, 2.4, 1.6);
+      tctx.fillRect(12.6, 9, 3, 1.6);
+      tctx.fillStyle = '#5b4a2a';
+      tctx.fillRect(9.4, 11.6, 2.8, 1.6);
+      tctx.fillRect(13.6, 14, 2.2, 1.6);
+      // Designated marksman rifle: wooden stock, long barrel, scope
+      inkedRoundRect(wctx, 1.2, 9, 10, 4, 1.4, '#6b4423', '#9a6a3a');
+      inkedRoundRect(wctx, 10.5, 8.2, 21.5, 2.6, 1, '#27272a', '#a1a1aa', '#09090b');
+      inkedRoundRect(wctx, 12.5, 5.2, 9.5, 2.6, 1.2, '#18181b', '#a3e635');
+      break;
+    }
+
     case 'hound':
     case 'turret':
     case 'drone':
     case 'tesla':
     case 'barricade':
     case 'watchtower':
+    case 'barracks':
     case 'zombie_dog':
     case 'raptor':
     case 'trike':
@@ -399,7 +538,8 @@ export function getUnitAtlas(subType: SurvivorType | ZombieType): UnitPartAtlas 
     case 'zombie_rex':
     case 'flyer': {
       // Dinosaurs only take their footprint (shadow width) and overall size from here
-      if (subType === 'raptor' || subType === 'zombie_raptor') widthFactor = 1.8;
+      if (subType === 'barracks') widthFactor = 2.7;
+      else if (subType === 'raptor' || subType === 'zombie_raptor') widthFactor = 1.8;
       else if (subType === 'trike') widthFactor = 2.7;
       else if (subType === 'rex') widthFactor = 3.0;
       else if (subType === 'zombie_rex') {
