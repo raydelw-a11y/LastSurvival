@@ -524,7 +524,7 @@ export const SHORT_UNIT_NAMES: Record<SurvivorType, string> = {
   juggernaut: 'Juggernaut',
   tesla: 'Tesla',
   barricade: 'Barricada',
-  watchtower: 'Torre',
+  watchtower: 'Torres',
   barracks: 'Barracón',
   soldier: 'Soldado',
   guard: 'Escudero',
@@ -919,7 +919,7 @@ export const SURVIVOR_CONFIGS: Record<SurvivorType, SurvivorConfig> = {
   },
   watchtower: {
     id: 'watchtower',
-    name: 'Torre de Vigilancia',
+    name: 'Torres de Vigilancia',
     roleTitle: 'Puesto de Tirador',
     unlockLevel: 2,
     cost: 20,
@@ -938,7 +938,7 @@ export const SURVIVOR_CONFIGS: Record<SurvivorType, SurvivorConfig> = {
     isSupport: true,
     isTower: true,
     description:
-      'Torre que instalas donde quieras. Aparece vacía: la unidad a distancia más cercana sube y dispara desde arriba con +35% de alcance, a salvo de los golpes.',
+      'Dos torres juntas, una al lado de la otra, que instalas donde quieras. Aparecen vacías: las unidades a distancia más cercanas suben (una por torre) y disparan desde arriba con +35% de alcance, a salvo de los golpes.',
     quotes: [],
     hotkey: 'V',
   },

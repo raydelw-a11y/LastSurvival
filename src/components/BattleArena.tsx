@@ -191,6 +191,10 @@ const SELL_TAG = { w: 72, h: 16, hitW: 40, hitH: 14, seconds: 4.5 };
 type SellRef = { kind: 'unit' | 'wall'; id: string; anchorId?: string };
 /** Shooter in a watchtower gets this much extra range. */
 const TOWER_RANGE_BONUS = 1.35;
+/** Shotguns / flamethrower: how far up or down the road (px) their cone still hits. */
+const CONE_HALF_DEPTH = 36;
+/** The Watchtower card installs two towers side by side: each stands this far from the tapped spot. */
+const TOWER_PAIR_OFFSET = 21;
 
 /** SIEGE: a press on the joystick zone moves the hero once it slides `slop` px; lifted before that it is a tap shot, and held still for `holdMs` it is a held shot. */
 const JOY_PENDING = { slop: 9, holdMs: 170 };
@@ -1967,7 +1971,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       return {
         x: u.x,
         y: Math.max(minY, u.y - tall - 14 * TAP),
-        refund: Math.round(cfg.cost / 2),
+        refund: Math.round(cfg.cost / (cfg.isTower ? 4 : 2)), // a tower is half of its card
         ax: u.x,
         ay: u.y,
         box: null as null | { x: number; y: number; w: number; h: number },
@@ -2253,7 +2257,19 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         sim.mouseLogical = { x: coords.x, y: coords.y, insideRoad: true };
         sim.placingUnit = null;
         setPlacingUnit(null);
-        deploySurvivor(type, false, coords.x, coords.y);
+        if (SURVIVOR_CONFIGS[type].isTower) {
+          // WATCHTOWER: one card, two towers side by side around the tapped spot
+          const built = sim.units.length;
+          deploySurvivor(type, false, coords.x - TOWER_PAIR_OFFSET, coords.y);
+          if (sim.units.length > built) {
+            // The twin is part of the same card: hand back what the first one just charged
+            sim.courage += SURVIVOR_CONFIGS[type].cost;
+            sim.unitCooldowns[type] = 0;
+            deploySurvivor(type, false, coords.x + TOWER_PAIR_OFFSET, coords.y);
+          }
+        } else {
+          deploySurvivor(type, false, coords.x, coords.y);
+        }
       }
       return;
     }
@@ -4093,11 +4109,16 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
               // SIEGE: the nearest zombie that is already on the bus (worth crossing over for)
               let busBiter: InternalUnit | null = null;
               let biterDist = Infinity;
-              // SIEGE: the nearest zombie that attacks from range (melee defenders charge it)
+              // SIEGE: the nearest zombie that attacks from range. Melee defenders charge it, and so do
+              // the shooters it out-ranges (Farmer, Policeman, Pyro, the short-range troops...)
               let shooter: InternalUnit | null = null;
               let shooterDist = Infinity;
               const hunts =
-                siege && !u.isRanged && !SURVIVOR_CONFIGS[u.subType as SurvivorType]?.isSupport;
+                siege &&
+                !u.isStationary &&
+                !u.inTowerId &&
+                !u.towerTargetId &&
+                !SURVIVOR_CONFIGS[u.subType as SurvivorType]?.isSupport;
               for (const other of sim.units) {
                 if (
                   other.team === 'zombie' &&
@@ -4125,6 +4146,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                   if (
                     hunts &&
                     other.spitsAcid &&
+                    (!u.isRanged || u.attackRange <= other.attackRange) &&
                     raw < shooterDist &&
                     (other.spitting ||
                       Math.hypot(other.x - BUS_CX, (other.y - BUS_CY) * DEPTH_W) <=
@@ -4136,10 +4158,13 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                 }
               }
 
-              // SIEGE: a melee defender does not wait for an enemy that shoots from afar. Unless it
-              // already has a zombie on top of it, that shooter is its target, however far it stands
+              // SIEGE: these defenders do not wait for an enemy that shoots from afar. Unless they
+              // already have a zombie on top of them (melee) or within their own range (shooters),
+              // that shooter is their target, however far it stands
               const charge: boolean =
-                !!shooter && (bestDist > SIEGE_CHARGE_BUSY || !!(closestZ as InternalUnit | null)?.spitsAcid);
+                !!shooter &&
+                (bestDist > (u.isRanged ? u.attackRange : SIEGE_CHARGE_BUSY) ||
+                  !!(closestZ as InternalUnit | null)?.spitsAcid);
               if (charge) {
                 closestZ = shooter;
                 bestDist = shooterDist;
@@ -4156,7 +4181,15 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                   ? Math.hypot(closestZ.x - u.x, (closestZ.y - u.y) * DEPTH_W) <= u.attackRange
                   : Math.abs(closestZ.x - u.x) <= u.attackRange &&
                     Math.abs(closestZ.y - u.y) <=
-                      (u.isRanged ? (u.chainTargets > 0 ? 64 : u.inTowerId ? 60 : 38) : 18));
+                      (u.isRanged
+                        ? u.chainTargets > 0
+                          ? 64
+                          : u.inTowerId
+                            ? 60
+                            : u.pellets > 1 || u.isFlame
+                              ? CONE_HALF_DEPTH - 6 // cone weapons step well inside their own cone first
+                              : 38
+                        : 18));
 
               if (closestZ && zInReach) {
                 u.facing = closestZ.x >= u.x ? 1 : -1;
@@ -4306,7 +4339,8 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                         if (
                           (z.x - u.x) * u.facing >= -6 &&
                           Math.abs(z.x - u.x) <= u.attackRange + 15 &&
-                          Math.abs(z.y - u.y) <= 36
+                          // (from a tower the cone reaches as deep as the tower lets it aim)
+                          Math.abs(z.y - u.y) <= (u.inTowerId ? 60 : CONE_HALF_DEPTH)
                         ) {
                           if (u.isFlame && z.state === 'corpse') {
                             z.hp = -999;
@@ -5022,16 +5056,20 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
 
         // Placement preview for an armed Turret / Tesla Coil (follows the pointer on the road)
         if (sim.placingUnit) {
-          const spot = clampPlacement(sim.mouseLogical.x, sim.mouseLogical.y);
-          renderPlacementGhost(
-            ctx,
-            sim.placingUnit,
-            spot.x,
-            spot.y,
-            SURVIVOR_CONFIGS[sim.placingUnit].attackRange,
-            sim.time,
-            sim.placingUnit === 'barricade' && wallIsFlat(spot.x, spot.y)
-          );
+          // (the Watchtower card shows both of its towers)
+          const twins = SURVIVOR_CONFIGS[sim.placingUnit].isTower ? [-TOWER_PAIR_OFFSET, TOWER_PAIR_OFFSET] : [0];
+          for (const off of twins) {
+            const spot = clampPlacement(sim.mouseLogical.x + off, sim.mouseLogical.y);
+            renderPlacementGhost(
+              ctx,
+              sim.placingUnit,
+              spot.x,
+              spot.y,
+              SURVIVOR_CONFIGS[sim.placingUnit].attackRange,
+              sim.time,
+              sim.placingUnit === 'barricade' && wallIsFlat(spot.x, spot.y)
+            );
+          }
         }
 
         // LAYER 3: Supersonic Sniper Trails, Shotgun Pellets & Ejected Brass Shells
