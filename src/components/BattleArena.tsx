@@ -130,6 +130,8 @@ interface InternalUnit extends RenderUnit {
   inTowerId?: string;
   /** Shooter: id of the watchtower it is walking to. */
   towerTargetId?: string;
+  /** The zombie this survivor is going after, so its squad mates can pick a different one */
+  preyId?: string;
   /** Shooter: attack range before the watchtower bonus. */
   baseAttackRange?: number;
   /** SIEGE: the spot around the bus this unit holds and walks back to after a fight. */
@@ -184,6 +186,10 @@ const SIEGE_AGGRO = 250;
 const SIEGE_CHARGE_MARGIN = 150;
 /** SIEGE: ...unless another zombie is already this close to them (they fight that one first). */
 const SIEGE_CHARGE_BUSY = 46;
+/** Survivors spread out over the enemies instead of all mobbing the nearest one: every squad mate
+ *  already on a zombie makes it look this much farther away (counting up to `max` of them). A zombie
+ *  already in reach always beats one that is not */
+const TARGET_SPREAD = { perAlly: 42, max: 3 };
 /** Depth counts 1.5x in every "how far is it" test of the 2.5D ground. */
 const DEPTH_W = 1.5;
 /** Sell tag that floats above a tapped fixed structure (world px). */
@@ -3609,6 +3615,14 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
             }
           }
 
+          // How many survivors are already on each zombie (kept up to date as each one picks below)
+          const preyCount = new Map<string, number>();
+          for (const o of sim.units) {
+            if (o.team !== 'survivor' || !o.preyId) continue;
+            if (o.hp <= 0 || o.state === 'dying' || o.state === 'corpse') o.preyId = undefined;
+            else preyCount.set(o.preyId, (preyCount.get(o.preyId) ?? 0) + 1);
+          }
+
           for (let i = sim.units.length - 1; i >= 0; i--) {
             const u = sim.units[i];
             if (!Number.isFinite(u.x)) u.x = HERO_SPAWN.x;
@@ -4113,6 +4127,12 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
               // the shooters it out-ranges (Farmer, Policeman, Pyro, the short-range troops...)
               let shooter: InternalUnit | null = null;
               let shooterDist = Infinity;
+              let bestScore = Infinity;
+              let shooterScore = Infinity;
+              // The squad spreads out: a zombie other survivors are already on counts as farther away
+              const spreads = !u.isPlayerControlled && !u.isStationary;
+              const myReach = u.isRanged ? u.attackRange : SIEGE_CHARGE_BUSY;
+              const maxCrowd = TARGET_SPREAD.perAlly * TARGET_SPREAD.max;
               const hunts =
                 siege &&
                 !u.isStationary &&
@@ -4135,7 +4155,23 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                       : 0;
                   const raw = Math.hypot(other.x - u.x, (other.y - u.y) * DEPTH_W);
                   const d = raw + priorityBias;
-                  if (d < bestDist) {
+                  const crowd = spreads
+                    ? Math.min(
+                        TARGET_SPREAD.max,
+                        (preyCount.get(other.id) ?? 0) - (u.preyId === other.id ? 1 : 0)
+                      ) * TARGET_SPREAD.perAlly
+                    : 0;
+                  // In reach: squeezed below `myReach`, so it never loses to a zombie it must walk to.
+                  // Out of the zone it would walk into: no spreading, the nearest of those still wins
+                  const engageable = siege ? raw < SIEGE_AGGRO : Math.abs(other.x - u.x) < 210;
+                  const score =
+                    raw <= myReach
+                      ? (myReach * Math.max(0, d + crowd)) / (myReach + maxCrowd)
+                      : engageable
+                        ? d + crowd
+                        : d + 5000;
+                  if (score < bestScore) {
+                    bestScore = score;
                     bestDist = d;
                     closestZ = other;
                   }
@@ -4147,11 +4183,12 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                     hunts &&
                     other.spitsAcid &&
                     (!u.isRanged || u.attackRange <= other.attackRange) &&
-                    raw < shooterDist &&
+                    raw + crowd < shooterScore &&
                     (other.spitting ||
                       Math.hypot(other.x - BUS_CX, (other.y - BUS_CY) * DEPTH_W) <=
                         SIEGE_LEASH + SIEGE_CHARGE_MARGIN)
                   ) {
+                    shooterScore = raw + crowd;
                     shooterDist = raw;
                     shooter = other;
                   }
@@ -4168,6 +4205,20 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
               if (charge) {
                 closestZ = shooter;
                 bestDist = shooterDist;
+              }
+
+              // Tells the rest of the squad which zombie it took (only while it really is on it)
+              const takes: string | undefined =
+                closestZ &&
+                (charge ||
+                  bestDist <= myReach ||
+                  (siege ? bestDist < SIEGE_AGGRO : Math.abs((closestZ as InternalUnit).x - u.x) < 210))
+                  ? (closestZ as InternalUnit).id
+                  : undefined;
+              if (takes !== u.preyId) {
+                if (u.preyId) preyCount.set(u.preyId, (preyCount.get(u.preyId) ?? 1) - 1);
+                if (takes) preyCount.set(takes, (preyCount.get(takes) ?? 0) + 1);
+                u.preyId = takes;
               }
 
               const distToBarricade = sim.barricadeX - u.x;

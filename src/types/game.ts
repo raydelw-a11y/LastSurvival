@@ -922,7 +922,7 @@ export const SURVIVOR_CONFIGS: Record<SurvivorType, SurvivorConfig> = {
     name: 'Torres de Vigilancia',
     roleTitle: 'Puesto de Tirador',
     unlockLevel: 2,
-    cost: 20,
+    cost: 30,
     prepTime: 12.0,
     baseHp: 210,
     baseDamage: 0,
