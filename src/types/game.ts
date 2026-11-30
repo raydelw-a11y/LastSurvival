@@ -503,7 +503,7 @@ export const BARRACKS_UNITS: SurvivorType[] = ['soldier', 'guard', 'sapper', 'gu
 
 export const BARRACKS = {
   /** Troops of one Barracks alive at the same time; it waits while it is at the cap. */
-  maxTroops: 5,
+  maxTroops: 10,
 };
 
 /** The active squad has no size cap: any number of unlocked units can be equipped. */
@@ -947,7 +947,7 @@ export const SURVIVOR_CONFIGS: Record<SurvivorType, SurvivorConfig> = {
     name: 'Barracón Militar',
     roleTitle: 'Cuartel de Tropas',
     unlockLevel: 3,
-    cost: 30,
+    cost: 40,
     prepTime: 22.0,
     baseHp: 260,
     baseDamage: 0,
@@ -963,7 +963,7 @@ export const SURVIVOR_CONFIGS: Record<SurvivorType, SurvivorConfig> = {
     isSupport: true,
     isBarracks: true,
     description:
-      'Cuartel que instalas donde quieras y entrena tropas militares por sí solo. Tócalo para elegir qué tropa produce (Soldado por defecto) o para apagarlo. Cada tropa gasta coraje al salir (de 4 a 12 💧) y es más débil que tus unidades; hasta 5 vivas por barracón: si cambias de tropa con el escuadrón lleno, la nueva releva a una antigua. Mejóralo para subir el nivel de sus tropas.',
+      'Cuartel que instalas donde quieras y entrena tropas militares por sí solo. Tócalo para elegir qué tropa produce (Soldado por defecto) o para apagarlo. Cada tropa gasta coraje al salir (de 4 a 12 💧) y es más débil que tus unidades; hasta 10 vivas por barracón: si cambias de tropa con el escuadrón lleno, la nueva releva a una antigua. Mejóralo para subir el nivel de sus tropas.',
     quotes: [],
     hotkey: 'B',
   },
