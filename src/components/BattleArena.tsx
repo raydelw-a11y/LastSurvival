@@ -190,6 +190,10 @@ const SIEGE_CHARGE_BUSY = 46;
  *  already on a zombie makes it look this much farther away (counting up to `max` of them). A zombie
  *  already in reach always beats one that is not */
 const TARGET_SPREAD = { perAlly: 42, max: 3 };
+/** SIEGE: melee defenders cover the whole ring around the bus. Any zombie this close to the bus is
+ *  theirs to intercept, wherever they stand, and a zombie that already has all the fighters it needs
+ *  (`secondsToKill` worth of them, `maxOn` at most) sends the rest to the ones nobody is on */
+const SIEGE_INTERCEPT = { zone: 340, secondsToKill: 4, maxOn: 6, surplus: 600 };
 /** Depth counts 1.5x in every "how far is it" test of the 2.5D ground. */
 const DEPTH_W = 1.5;
 /** Sell tag that floats above a tapped fixed structure (world px). */
@@ -4133,6 +4137,8 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
               const spreads = !u.isPlayerControlled && !u.isStationary;
               const myReach = u.isRanged ? u.attackRange : SIEGE_CHARGE_BUSY;
               const maxCrowd = TARGET_SPREAD.perAlly * TARGET_SPREAD.max;
+              let bestInZone = false;
+              const myDps = u.damage / Math.max(0.2, u.attackCooldown);
               const hunts =
                 siege &&
                 !u.isStationary &&
@@ -4155,25 +4161,41 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                       : 0;
                   const raw = Math.hypot(other.x - u.x, (other.y - u.y) * DEPTH_W);
                   const d = raw + priorityBias;
-                  const crowd = spreads
-                    ? Math.min(
-                        TARGET_SPREAD.max,
-                        (preyCount.get(other.id) ?? 0) - (u.preyId === other.id ? 1 : 0)
-                      ) * TARGET_SPREAD.perAlly
+                  const others = spreads
+                    ? (preyCount.get(other.id) ?? 0) - (u.preyId === other.id ? 1 : 0)
                     : 0;
-                  // In reach: squeezed below `myReach`, so it never loses to a zombie it must walk to.
-                  // Out of the zone it would walk into: no spreading, the nearest of those still wins
-                  const engageable = siege ? raw < SIEGE_AGGRO : Math.abs(other.x - u.x) < 210;
+                  // SIEGE melee: how many fighters this zombie is worth, and whether it has them
+                  const intercepts = hunts && spreads && !u.isRanged;
+                  const needs = intercepts
+                    ? Math.min(
+                        SIEGE_INTERCEPT.maxOn,
+                        Math.max(1, Math.ceil(other.maxHp / (myDps || 1) / SIEGE_INTERCEPT.secondsToKill))
+                      )
+                    : Infinity;
+                  const surplus = others >= needs;
+                  const crowd = surplus
+                    ? needs * TARGET_SPREAD.perAlly + (others - needs + 1) * SIEGE_INTERCEPT.surplus
+                    : Math.min(TARGET_SPREAD.max, others) * TARGET_SPREAD.perAlly;
+                  const inZone =
+                    intercepts &&
+                    Math.hypot(other.x - BUS_CX, (other.y - BUS_CY) * DEPTH_W) <= SIEGE_INTERCEPT.zone;
+                  // In reach: squeezed below `myReach`, so it never loses to a zombie it must walk to
+                  // (unless it already has fighters to spare). Out of the zone it would walk into: no
+                  // spreading, the nearest of those still wins
+                  const engageable = siege
+                    ? raw < SIEGE_AGGRO || inZone
+                    : Math.abs(other.x - u.x) < 210;
                   const score =
-                    raw <= myReach
+                    raw <= myReach && !surplus
                       ? (myReach * Math.max(0, d + crowd)) / (myReach + maxCrowd)
                       : engageable
                         ? d + crowd
-                        : d + 5000;
+                        : d + 50000;
                   if (score < bestScore) {
                     bestScore = score;
                     bestDist = d;
                     closestZ = other;
+                    bestInZone = inZone;
                   }
                   if (siege && raw < biterDist && busGap(other.x, other.y).d <= 60) {
                     biterDist = raw;
@@ -4205,12 +4227,14 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
               if (charge) {
                 closestZ = shooter;
                 bestDist = shooterDist;
+                bestInZone = false;
               }
 
               // Tells the rest of the squad which zombie it took (only while it really is on it)
               const takes: string | undefined =
                 closestZ &&
                 (charge ||
+                  bestInZone ||
                   bestDist <= myReach ||
                   (siege ? bestDist < SIEGE_AGGRO : Math.abs((closestZ as InternalUnit).x - u.x) < 210))
                   ? (closestZ as InternalUnit).id
@@ -4515,7 +4539,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                   // SIEGE: fight what comes close (or what is on the bus), otherwise hold the post
                   u.state = 'march';
                   const prey: InternalUnit | null =
-                    closestZ && (charge || bestDist < SIEGE_AGGRO) ? closestZ : busBiter;
+                    closestZ && (charge || bestInZone || bestDist < SIEGE_AGGRO) ? closestZ : busBiter;
                   const fromBus = (px: number, py: number) =>
                     Math.hypot(px - BUS_CX, (py - BUS_CY) * DEPTH_W);
                   let gx = 0;
