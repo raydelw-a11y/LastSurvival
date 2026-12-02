@@ -186,14 +186,22 @@ const SIEGE_AGGRO = 250;
 const SIEGE_CHARGE_MARGIN = 150;
 /** SIEGE: ...unless another zombie is already this close to them (they fight that one first). */
 const SIEGE_CHARGE_BUSY = 46;
+/** CALL THE HORDE button: an extra pack of the mission's infected, on top of its enemy budget, for
+ *  the player who wants more to kill. `size` grows by `perSector`; they come in bursts of `burst`
+ *  every `every` seconds, and the button rests for `cooldown` seconds */
+const CALL_HORDE = { size: 8, perSector: 2, burst: 3, every: 0.7, cooldown: 15 };
 /** Survivors spread out over the enemies instead of all mobbing the nearest one: every squad mate
  *  already on a zombie makes it look this much farther away (counting up to `max` of them). A zombie
  *  already in reach always beats one that is not */
 const TARGET_SPREAD = { perAlly: 42, max: 3 };
-/** SIEGE: melee defenders cover the whole ring around the bus. Any zombie this close to the bus is
- *  theirs to intercept, wherever they stand, and a zombie that already has all the fighters it needs
- *  (`secondsToKill` worth of them, `maxOn` at most) sends the rest to the ones nobody is on */
-const SIEGE_INTERCEPT = { zone: 340, secondsToKill: 4, maxOn: 6, surplus: 600 };
+/** SIEGE: melee defenders cover everything they are allowed to reach around the bus (`SIEGE_LEASH`),
+ *  wherever they stand: nobody waits at a post while a squad mate is being eaten on the other side.
+ *  They share the zombies out: one nobody is on always beats one that is taken (`taken` px farther
+ *  per round of fighters already on it), and only the tough ones are worth several fighters per
+ *  round — as many as it takes to kill it in `secondsToKill`, `maxOn` at most. `swing` is the time a
+ *  blow takes on top of its cooldown. A defender never drops the zombie it is already hitting, and
+ *  `keep` stops it from changing its mind on the way to one */
+const SIEGE_INTERCEPT = { secondsToKill: 12, maxOn: 6, taken: 600, perAlly: 40, swing: 0.3, keep: 30 };
 /** Depth counts 1.5x in every "how far is it" test of the 2.5D ground. */
 const DEPTH_W = 1.5;
 /** Sell tag that floats above a tapped fixed structure (world px). */
@@ -570,6 +578,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
   });
   const [fortressExit, setFortressExit] = useState<boolean>(false);
   const [hordeTriggered, setHordeTriggered] = useState<boolean>(false);
+  const [callHordeCd, setCallHordeCd] = useState<number>(0);
   const [rushWarningState, setRushWarningState] = useState<{
     active: boolean;
     yPct: number;
@@ -644,6 +653,10 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     enemiesToSpawn: fortress ? Infinity : getMissionEnemyCount(mission, ultra),
     // FINAL HORDE: a huge last wave that closes every mission
     hordeToSpawn: fortress ? 0 : getMissionHordeCount(mission, ultra),
+    // CALL THE HORDE: extra zombies the player asked for, still to walk in, and the button's rest
+    calledToSpawn: 0,
+    calledBurstTimer: 0,
+    callHordeCd: 0,
     // FORTRESS: hordes launched so far, hordes resisted, and whether the last one is still being fought
     fortressHorde: 0,
     fortressResisted: 0,
@@ -1686,6 +1699,19 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
   );
 
   // Activate Top-Center Fury Bottle Buff (gives golden halo to all units + Bill Rifle Barrage)
+  /** CALL THE HORDE: the player asks for an extra pack of infected (more kills, more loot) */
+  const callHorde = useCallback(() => {
+    const sim = simRef.current;
+    if (sim.phase !== 'combat' || sim.callHordeCd > 0) return;
+    sim.calledToSpawn += CALL_HORDE.size + CALL_HORDE.perSector * (initialSector - 1);
+    sim.calledBurstTimer = 0.6;
+    sim.callHordeCd = CALL_HORDE.cooldown;
+    setCallHordeCd(CALL_HORDE.cooldown);
+    soundFX.playSiren();
+    sim.screenShake = Math.max(sim.screenShake, 6);
+    addFloatingText('📣 ¡HORDA LLAMADA!', sim.camX + 360 * TAP, sim.camY + 150 * TAP, 28, '#fb923c', true);
+  }, [addFloatingText, initialSector]);
+
   const triggerFuryWhiskeyBuff = useCallback(() => {
     const sim = simRef.current;
     if (sim.phase !== 'combat' || pausedRef.current) return;
@@ -1807,6 +1833,8 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         selectHeroWeapon(idx < 0 ? lastWeaponByCat.current[cat] : list[(idx + 1) % list.length]);
       } else if (key === 'q') {
         selectTacticalItem('blue_barrel');
+      } else if (key === 'h') {
+        callHorde();
       } else if (key === 'r') {
         requestHeroReload();
       } else if (key === 'x') {
@@ -1845,6 +1873,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     };
   }, [
     activateUnit,
+    callHorde,
     cancelPlacement,
     selectHeroWeapon,
     requestHeroReload,
@@ -2982,6 +3011,23 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
             }
           }
 
+          // CALL THE HORDE: the pack the player asked for walks in (from all around in SIEGE)
+          if (sim.callHordeCd > 0) sim.callHordeCd = Math.max(0, sim.callHordeCd - dt);
+          if (sim.calledToSpawn > 0) {
+            sim.calledBurstTimer -= dt;
+            if (sim.calledBurstTimer <= 0 && aliveNow < maxActiveZombies + 14) {
+              sim.calledBurstTimer = CALL_HORDE.every;
+              const calledPool: ZombieType[] = [...mission.zombiePool, 'runner'];
+              const burst = Math.min(sim.calledToSpawn, CALL_HORDE.burst);
+              for (let i = 0; i < burst; i++) {
+                sim.calledToSpawn -= 1;
+                const cType = calledPool[Math.floor(Math.random() * calledPool.length)];
+                if (siege) spawnZombie(cType);
+                else spawnZombie(cType, sim.barricadeX - 10 - i * 16 - Math.random() * 20);
+              }
+            }
+          }
+
           // Count alive zombies for Dynamic Pressure Cap & Anti-Dead-Air Pacing
           let aliveZombies = 0;
           for (let i = 0; i < sim.units.length; i++) {
@@ -3002,6 +3048,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
             sim.enemiesToSpawn <= 0 &&
             sim.hordeTriggered &&
             sim.hordeToSpawn <= 0 &&
+            sim.calledToSpawn <= 0 &&
             aliveZombies === 0 &&
             sim.phase === 'combat'
           ) {
@@ -4138,7 +4185,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
               const myReach = u.isRanged ? u.attackRange : SIEGE_CHARGE_BUSY;
               const maxCrowd = TARGET_SPREAD.perAlly * TARGET_SPREAD.max;
               let bestInZone = false;
-              const myDps = u.damage / Math.max(0.2, u.attackCooldown);
+              const myDps = u.damage / (Math.max(0.2, u.attackCooldown) + SIEGE_INTERCEPT.swing);
               const hunts =
                 siege &&
                 !u.isStationary &&
@@ -4164,7 +4211,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                   const others = spreads
                     ? (preyCount.get(other.id) ?? 0) - (u.preyId === other.id ? 1 : 0)
                     : 0;
-                  // SIEGE melee: how many fighters this zombie is worth, and whether it has them
+                  // SIEGE melee: how many fighters a round on this zombie is (several only for tough ones)
                   const intercepts = hunts && spreads && !u.isRanged;
                   const needs = intercepts
                     ? Math.min(
@@ -4172,25 +4219,27 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                         Math.max(1, Math.ceil(other.maxHp / (myDps || 1) / SIEGE_INTERCEPT.secondsToKill))
                       )
                     : Infinity;
-                  const surplus = others >= needs;
-                  const crowd = surplus
-                    ? needs * TARGET_SPREAD.perAlly + (others - needs + 1) * SIEGE_INTERCEPT.surplus
-                    : Math.min(TARGET_SPREAD.max, others) * TARGET_SPREAD.perAlly;
+                  const crowd = !intercepts
+                    ? Math.min(TARGET_SPREAD.max, others) * TARGET_SPREAD.perAlly
+                    : Math.floor(others / needs) * SIEGE_INTERCEPT.taken + others * SIEGE_INTERCEPT.perAlly;
                   const inZone =
                     intercepts &&
-                    Math.hypot(other.x - BUS_CX, (other.y - BUS_CY) * DEPTH_W) <= SIEGE_INTERCEPT.zone;
-                  // In reach: squeezed below `myReach`, so it never loses to a zombie it must walk to
-                  // (unless it already has fighters to spare). Out of the zone it would walk into: no
-                  // spreading, the nearest of those still wins
+                    Math.hypot(other.x - BUS_CX, (other.y - BUS_CY) * DEPTH_W) <= SIEGE_LEASH;
+                  // In reach: squeezed below `myReach`, so it never loses to a zombie it must walk to.
+                  // Out of the zone it would walk into: no spreading, the nearest of those still wins
                   const engageable = siege
                     ? raw < SIEGE_AGGRO || inZone
                     : Math.abs(other.x - u.x) < 210;
+                  // SIEGE melee: the zombie it is already fighting stays its target until it falls
+                  const mine = intercepts && u.preyId === other.id;
                   const score =
-                    raw <= myReach && !surplus
-                      ? (myReach * Math.max(0, d + crowd)) / (myReach + maxCrowd)
-                      : engageable
-                        ? d + crowd
-                        : d + 50000;
+                    mine && raw <= myReach
+                      ? -1
+                      : raw <= myReach
+                        ? (myReach * Math.max(0, d + Math.min(crowd, maxCrowd))) / (myReach + maxCrowd)
+                        : engageable
+                          ? d + crowd - (mine ? SIEGE_INTERCEPT.keep : 0)
+                          : d + 50000;
                   if (score < bestScore) {
                     bestScore = score;
                     bestDist = d;
@@ -4931,11 +4980,12 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
             setUnitCooldowns({ ...sim.unitCooldowns });
             setItemCooldowns({ ...sim.itemCooldowns });
             setTimeRemaining(Math.ceil(sim.timeRemaining));
+            setCallHordeCd(Math.ceil(sim.callHordeCd));
             {
               let alive = 0;
               for (const zz of sim.units) if (zz.team === 'zombie' && zz.hp > 0) alive++;
               if (fortress) syncFortressHud();
-              else setEnemiesLeft(sim.enemiesToSpawn + sim.hordeToSpawn + alive);
+              else setEnemiesLeft(sim.enemiesToSpawn + sim.hordeToSpawn + sim.calledToSpawn + alive);
             }
             {
               const hw = HERO_WEAPONS[sim.heroWeapon];
@@ -5557,6 +5607,18 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       {/* TOP-RIGHT FLOATING COINS BAR & CAMPAIGN MAP BUTTON                    */}
       {/* ===================================================================== */}
       <div className="absolute top-2 right-3 safe-r z-20 flex items-center gap-2">
+        <button
+          onClick={callHorde}
+          disabled={callHordeCd > 0}
+          className={`px-2 py-0.5 rounded-xs border text-[10px] font-extrabold shadow whitespace-nowrap ${
+            callHordeCd > 0
+              ? 'bg-zinc-800/80 border-zinc-600 text-zinc-400 cursor-default'
+              : 'bg-red-900/90 hover:bg-red-800 border-red-400 text-amber-100 cursor-pointer'
+          }`}
+          title="Llamar horda: atrae un grupo extra de infectados [H]"
+        >
+          {callHordeCd > 0 ? `📣 ${callHordeCd}s` : '📣 Horda'}
+        </button>
         <button
           onClick={fortress ? requestFortressExit : onRetreat}
           className="px-2 py-0.5 rounded-xs bg-[#323626]/90 hover:bg-[#414732] border border-[#8e9472] text-[10px] font-extrabold text-amber-200 shadow cursor-pointer"
