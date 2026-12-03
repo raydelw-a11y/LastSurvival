@@ -137,8 +137,15 @@ interface InternalUnit extends RenderUnit {
   /** SIEGE: the spot around the bus this unit holds and walks back to after a fight. */
   guardX?: number;
   guardY?: number;
-  /** SIEGE: seconds spent standing at its post with nothing to fight. */
-  guardIdle?: number;
+  /** SIEGE: the side of the bus (guard sector) this defender covers, and seconds until it may
+   *  change it. On a zombie, `side` is the sector it is in this frame. */
+  guardSec?: number;
+  sideCd?: number;
+  side?: number;
+  /** SIEGE: a zombie's distance to the bus this frame (flattened ellipse, like `SIEGE_LEASH`). */
+  busD?: number;
+  /** SIEGE: the zombie near the bus this defender was called back for. */
+  recallId?: string;
   /** Ranged zombie: it is standing still, firing at something in its range. */
   spitting?: boolean;
   /** Barracks: the troop it is training (BARRACKS_UNITS[0] by default). */
@@ -201,7 +208,45 @@ const TARGET_SPREAD = { perAlly: 42, max: 3 };
  *  round — as many as it takes to kill it in `secondsToKill`, `maxOn` at most. `swing` is the time a
  *  blow takes on top of its cooldown. A defender never drops the zombie it is already hitting, and
  *  `keep` stops it from changing its mind on the way to one */
-const SIEGE_INTERCEPT = { secondsToKill: 12, maxOn: 6, taken: 600, perAlly: 40, swing: 0.3, keep: 30 };
+const SIEGE_INTERCEPT = {
+  secondsToKill: 12,
+  maxOn: 6,
+  taken: 600,
+  /** A tough zombie that still lacks fighters: behind any zombie nobody is on, ahead of a full one */
+  underManned: 300,
+  perAlly: 40,
+  swing: 0.3,
+  keep: 30,
+};
+/** SIEGE: the defenders share out the sides of the bus (the 8 guard sectors) in proportion to what
+ *  is coming from each: an infected counts `far`, `near` (inside `nearDist`) or `biting` (on the
+ *  bus), times its toughness. Each defender takes the side with most threat per defender already
+ *  on it, staying on its own unless another is `stay` times better, and may change sides only
+ *  every `rethink` seconds. `quiet` is what an empty side is still worth, so the squad never
+ *  piles up on the only side under attack and leaves the rest of the bus open. It holds its post on that side, and a zombie on another side looks
+ *  `perStep` px farther away per sector between them; melee defenders do not cross more than
+ *  `reach` sectors to intercept. A zombie biting the bus is everybody's business until
+ *  `onBiter` defenders are on it */
+const SIEGE_SIDES = {
+  far: 0.7,
+  near: 1.6,
+  biting: 3,
+  nearDist: 520,
+  quiet: 0.5,
+  stay: 1.4,
+  rethink: 1.5,
+  perStep: 150,
+  reach: 2,
+  onBiter: 2,
+};
+/** SIEGE: with nothing to fight near the bus, its defenders go out to meet the infected that are
+ *  still far away — on their own side or the next one (`sides`), up to `range` px from the bus —
+ *  instead of waiting for them. A far zombie looks `farPen` px farther than one near the bus, so
+ *  those always come first; shooters share the ones they walk to (`perAlly` px per squad mate on
+ *  it). And the bus is never left alone: every zombie that gets inside the defended zone with
+ *  nobody on it calls back the nearest defender that is idle or fighting far away, and that one
+ *  drops everything for it */
+const SIEGE_SORTIE = { range: 600, sides: 1, farPen: 350, perAlly: 110 };
 /** Depth counts 1.5x in every "how far is it" test of the 2.5D ground. */
 const DEPTH_W = 1.5;
 /** Sell tag that floats above a tapped fixed structure (world px). */
@@ -454,35 +499,76 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       ((Math.round((a / (Math.PI * 2)) * GUARD_SECTORS) % GUARD_SECTORS) + GUARD_SECTORS) % GUARD_SECTORS
     );
   };
+  /** How many sectors apart two sides of the bus are (0..4). */
+  const sideSteps = (a: number, b: number) => {
+    const d = Math.abs(a - b) % GUARD_SECTORS;
+    return Math.min(d, GUARD_SECTORS - d);
+  };
+  /** Does this survivor count as a defender of the side it holds? (walkers that fight) */
+  const coversSide = (o: InternalUnit) =>
+    o.team === 'survivor' &&
+    o.guardSec !== undefined &&
+    !o.isStationary &&
+    !o.isPlayerControlled &&
+    !o.inTowerId &&
+    !o.towerTargetId &&
+    !SURVIVOR_CONFIGS[o.subType as SurvivorType]?.isSupport;
   /**
-   * SIEGE: a post on the ring around the bus, on the side with most infected and fewest
-   * defenders. With `self` it only answers when another side clearly needs that unit more.
+   * SIEGE: what is coming from each side of the bus (on the ground / in the air) and how many
+   * defenders already cover it. Also notes on every zombie the side it is on.
    */
-  const pickGuardPost = (ranged: boolean, self?: InternalUnit): { x: number; y: number } | null => {
-    const score = new Array<number>(GUARD_SECTORS).fill(0);
+  type SiegeSides = { ground: number[]; air: number[]; cover: number[] };
+  const readSiegeSides = (): SiegeSides => {
+    const sides: SiegeSides = {
+      ground: new Array<number>(GUARD_SECTORS).fill(0),
+      air: new Array<number>(GUARD_SECTORS).fill(0),
+      cover: new Array<number>(GUARD_SECTORS).fill(0),
+    };
     for (const o of simRef.current.units) {
-      if (o === self || o.hp <= 0 || o.state === 'corpse' || o.state === 'dying') continue;
+      if (o.hp <= 0 || o.state === 'corpse' || o.state === 'dying') continue;
       if (o.team === 'zombie') {
-        const near = Math.hypot(o.x - BUS_CX, (o.y - BUS_CY) / 0.62) < 520;
-        score[guardSector(o.x, o.y)] += near ? 1.6 : 0.7;
-      } else if (o.guardX !== undefined && o.guardY !== undefined) {
-        score[guardSector(o.guardX, o.guardY)] -= 2;
+        const s = guardSector(o.x, o.y);
+        o.side = s;
+        o.busD = Math.hypot(o.x - BUS_CX, (o.y - BUS_CY) * DEPTH_W);
+        const w =
+          busGap(o.x, o.y).d <= 60
+            ? SIEGE_SIDES.biting
+            : Math.hypot(o.x - BUS_CX, (o.y - BUS_CY) / 0.62) < SIEGE_SIDES.nearDist
+              ? SIEGE_SIDES.near
+              : SIEGE_SIDES.far;
+        const tough = Math.min(3, Math.max(1, Math.sqrt(o.maxHp / 60)));
+        (o.isFlying ? sides.air : sides.ground)[s] += w * tough;
+      } else if (coversSide(o)) {
+        sides.cover[o.guardSec as number] += 1;
       }
     }
-    let best = 0;
-    let bestScore = -Infinity;
+    return sides;
+  };
+  /**
+   * SIEGE: the side a defender should cover — the one with most threat per defender already on
+   * it (`sides.cover` must not count this defender). It keeps its own side (`own`) unless another
+   * one is clearly worse off, and among those the nearer ones win.
+   */
+  const pickSide = (sides: SiegeSides, ranged: boolean, own?: number): number => {
+    let best = own ?? 0;
+    let bestV = -Infinity;
     for (let s = 0; s < GUARD_SECTORS; s++) {
-      const sc = score[s] + Math.random() * 0.8;
-      if (sc > bestScore) {
-        bestScore = sc;
+      // Square root: a big pack gets more defenders, but never all of them while others come
+      const threat = Math.sqrt(sides.ground[s] + (ranged ? sides.air[s] : 0)) + SIEGE_SIDES.quiet;
+      let v = threat / (2 * sides.cover[s] + 1);
+      if (own === undefined) v *= 1 + Math.random() * 0.1;
+      else if (s === own) v *= SIEGE_SIDES.stay;
+      else v *= 1 - 0.04 * sideSteps(s, own);
+      if (v > bestV) {
+        bestV = v;
         best = s;
       }
     }
-    if (self && self.guardX !== undefined && self.guardY !== undefined) {
-      const own = guardSector(self.guardX, self.guardY);
-      if (best === own || bestScore < score[own] + 2.5) return null;
-    }
-    const ang = (best / GUARD_SECTORS) * Math.PI * 2 + (Math.random() - 0.5) * 0.55;
+    return best;
+  };
+  /** SIEGE: a post on the ring around the bus, on the given side of it. */
+  const guardPostIn = (sector: number, ranged: boolean): { x: number; y: number } => {
+    const ang = (sector / GUARD_SECTORS) * Math.PI * 2 + (Math.random() - 0.5) * 0.55;
     const r = ranged ? 150 + Math.random() * 40 : 205 + Math.random() * 40;
     return outOfBus(
       clampN(BUS_CX + Math.cos(ang) * r, 30, WORLD_WIDTH - 30),
@@ -1354,6 +1440,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       // SIEGE: every walking defender gets a post on the ring around the bus and steps out of
       // the bus on that side
       let post: { x: number; y: number } | null = null;
+      let postSec: number | undefined;
       if (siege && customX === undefined) {
         if (cfg.isStationary) {
           const a = Math.random() * Math.PI * 2;
@@ -1361,7 +1448,9 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
           spawnX = spot.x;
           spawnY = spot.y;
         } else {
-          post = pickGuardPost(cfg.isRanged) ?? { x: BUS_RECT.x1 + 60, y: BUS_CY };
+          // ...on the side of the bus that most needs one more defender
+          postSec = pickSide(readSiegeSides(), !!cfg.isRanged);
+          post = guardPostIn(postSec, !!cfg.isRanged);
           const door = busGap(post.x, post.y);
           const out = Math.hypot(post.x - door.px, post.y - door.py) || 1;
           spawnX = door.px + ((post.x - door.px) / out) * 8;
@@ -1423,6 +1512,8 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         vz: freeInitial ? 0 : 18,
         guardX: post?.x,
         guardY: post?.y,
+        guardSec: postSec,
+        sideCd: postSec === undefined ? undefined : SIEGE_SIDES.rethink,
         homeId: trainedBy?.id,
         produces: cfg.isBarracks ? BARRACKS_UNITS[0] : undefined,
         prodOn: cfg.isBarracks ? true : undefined,
@@ -3673,6 +3764,54 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
             if (o.hp <= 0 || o.state === 'dying' || o.state === 'corpse') o.preyId = undefined;
             else preyCount.set(o.preyId, (preyCount.get(o.preyId) ?? 0) + 1);
           }
+          // SIEGE: what comes from each side of the bus and who covers it (kept up to date below)
+          const sides = siege ? readSiegeSides() : null;
+          // SIEGE: nobody walks up to the bus unopposed while its defenders are out. Every zombie
+          // inside the defended zone that no one is on calls back the nearest defender that is
+          // idle or busy far away (those already fighting near the bus stay on theirs)
+          if (sides) {
+            const live = new Map<string, InternalUnit>();
+            for (const o of sim.units) {
+              if (o.team === 'zombie' && o.hp > 0 && o.state !== 'corpse' && o.state !== 'dying') {
+                live.set(o.id, o);
+              }
+            }
+            const free: InternalUnit[] = [];
+            for (const o of sim.units) {
+              if (o.team !== 'survivor') continue;
+              const fights = o.hp > 0 && o.state !== 'dying' && o.state !== 'corpse' && coversSide(o);
+              if (o.recallId) {
+                const z = live.get(o.recallId);
+                if (!fights || !z || (z.busD ?? 0) > SIEGE_LEASH + 40) o.recallId = undefined;
+              }
+              if (fights && !o.recallId) {
+                const z = o.preyId ? live.get(o.preyId) : undefined;
+                if (!z || (z.busD ?? 0) > SIEGE_LEASH) free.push(o);
+              }
+            }
+            if (free.length > 0) {
+              const urgent = [...live.values()]
+                .filter((z) => (z.busD ?? Infinity) <= SIEGE_LEASH && (preyCount.get(z.id) ?? 0) <= 0)
+                .sort((a, b) => (a.busD ?? 0) - (b.busD ?? 0));
+              for (const z of urgent) {
+                let pick = -1;
+                let pickD = Infinity;
+                for (let k = 0; k < free.length; k++) {
+                  const r = free[k];
+                  if (z.isFlying && !r.isRanged) continue;
+                  const rd = Math.hypot(z.x - r.x, (z.y - r.y) * DEPTH_W);
+                  if (rd < pickD) {
+                    pickD = rd;
+                    pick = k;
+                  }
+                }
+                if (pick < 0) continue;
+                free[pick].recallId = z.id;
+                free.splice(pick, 1);
+                if (free.length === 0) break;
+              }
+            }
+          }
 
           for (let i = sim.units.length - 1; i >= 0; i--) {
             const u = sim.units[i];
@@ -4184,7 +4323,11 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
               const spreads = !u.isPlayerControlled && !u.isStationary;
               const myReach = u.isRanged ? u.attackRange : SIEGE_CHARGE_BUSY;
               const maxCrowd = TARGET_SPREAD.perAlly * TARGET_SPREAD.max;
+              // SIEGE: it walks to its target wherever that is / even out of the defended zone /
+              // because it was called back for it
               let bestInZone = false;
+              let bestFar = false;
+              let bestRecalled = false;
               const myDps = u.damage / (Math.max(0.2, u.attackCooldown) + SIEGE_INTERCEPT.swing);
               const hunts =
                 siege &&
@@ -4192,6 +4335,25 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                 !u.inTowerId &&
                 !u.towerTargetId &&
                 !SURVIVOR_CONFIGS[u.subType as SurvivorType]?.isSupport;
+              // SIEGE: which side of the bus this defender covers (it holds its post there)
+              if (sides && !u.isStationary && !u.isPlayerControlled && !u.inTowerId && !u.towerTargetId) {
+                u.sideCd = (u.sideCd ?? 0) - dt;
+                if (u.guardSec === undefined || u.sideCd <= 0) {
+                  if (coversSide(u)) sides.cover[u.guardSec as number] -= 1;
+                  const sec = pickSide(sides, u.isRanged, u.guardSec);
+                  if (sec !== u.guardSec) {
+                    u.guardSec = sec;
+                    const np = guardPostIn(sec, u.isRanged);
+                    u.guardX = np.x;
+                    u.guardY = np.y;
+                    u.sideCd = SIEGE_SIDES.rethink;
+                  } else {
+                    u.sideCd = 0.25;
+                  }
+                  if (coversSide(u)) sides.cover[sec] += 1;
+                }
+              }
+              const mySide = sides && spreads ? u.guardSec : undefined;
               for (const other of sim.units) {
                 if (
                   other.team === 'zombie' &&
@@ -4219,47 +4381,87 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                         Math.max(1, Math.ceil(other.maxHp / (myDps || 1) / SIEGE_INTERCEPT.secondsToKill))
                       )
                     : Infinity;
+                  // SIEGE: a walking defender that fights and picks its own targets
+                  const guards = hunts && spreads;
+                  // A zombie nobody is on comes first, then a tough one still short of fighters
                   const crowd = !intercepts
-                    ? Math.min(TARGET_SPREAD.max, others) * TARGET_SPREAD.perAlly
-                    : Math.floor(others / needs) * SIEGE_INTERCEPT.taken + others * SIEGE_INTERCEPT.perAlly;
+                    ? guards
+                      ? Math.min(4, others) * SIEGE_SORTIE.perAlly
+                      : Math.min(TARGET_SPREAD.max, others) * TARGET_SPREAD.perAlly
+                    : others === 0
+                      ? 0
+                      : (others < needs
+                          ? SIEGE_INTERCEPT.underManned
+                          : Math.floor(others / needs) * SIEGE_INTERCEPT.taken) +
+                        others * SIEGE_INTERCEPT.perAlly;
+                  // SIEGE: every defender looks after its own side of the bus first
+                  const steps =
+                    mySide === undefined
+                      ? 0
+                      : sideSteps(other.side ?? guardSector(other.x, other.y), mySide);
+                  const sidePen = steps * SIEGE_SIDES.perStep;
+                  const zBusD = Math.hypot(other.x - BUS_CX, (other.y - BUS_CY) * DEPTH_W);
+                  const nearBus = zBusD <= SIEGE_LEASH;
+                  // Near the bus: it walks to the ones on its side (fighters reach a bit farther round)
                   const inZone =
-                    intercepts &&
-                    Math.hypot(other.x - BUS_CX, (other.y - BUS_CY) * DEPTH_W) <= SIEGE_LEASH;
+                    guards &&
+                    nearBus &&
+                    steps <= (u.isRanged ? SIEGE_SORTIE.sides : SIEGE_SIDES.reach);
+                  // Far from the bus: it goes out to meet the ones coming down its side
+                  const sortie =
+                    guards && !nearBus && steps <= SIEGE_SORTIE.sides && zBusD <= SIEGE_SORTIE.range;
+                  // Called back for this one: it got near the bus with nobody on it
+                  const recalled = guards && u.recallId === other.id;
                   // In reach: squeezed below `myReach`, so it never loses to a zombie it must walk to.
                   // Out of the zone it would walk into: no spreading, the nearest of those still wins
                   const engageable = siege
-                    ? raw < SIEGE_AGGRO || inZone
+                    ? raw < SIEGE_AGGRO || inZone || sortie || recalled
                     : Math.abs(other.x - u.x) < 210;
-                  // SIEGE melee: the zombie it is already fighting stays its target until it falls
-                  const mine = intercepts && u.preyId === other.id;
-                  const score =
-                    mine && raw <= myReach
+                  // SIEGE: the zombie it is already on. A fighter keeps it until it falls
+                  const mine = guards && u.preyId === other.id;
+                  const score = recalled
+                    ? -4000
+                    : mine && !u.isRanged && raw <= myReach
                       ? -1
                       : raw <= myReach
                         ? (myReach * Math.max(0, d + Math.min(crowd, maxCrowd))) / (myReach + maxCrowd)
                         : engageable
-                          ? d + crowd - (mine ? SIEGE_INTERCEPT.keep : 0)
+                          ? d +
+                            crowd +
+                            sidePen +
+                            (sortie && raw >= SIEGE_AGGRO ? SIEGE_SORTIE.farPen : 0) -
+                            (mine ? SIEGE_INTERCEPT.keep : 0)
                           : d + 50000;
                   if (score < bestScore) {
                     bestScore = score;
                     bestDist = d;
                     closestZ = other;
-                    bestInZone = inZone;
+                    bestInZone = inZone || sortie || recalled;
+                    bestFar = sortie;
+                    bestRecalled = recalled;
                   }
-                  if (siege && raw < biterDist && busGap(other.x, other.y).d <= 60) {
-                    biterDist = raw;
-                    busBiter = other;
+                  // On the bus: the defenders of that side go, and anybody else while it lacks them
+                  if (
+                    siege &&
+                    (steps <= 1 || others < SIEGE_SIDES.onBiter) &&
+                    busGap(other.x, other.y).d <= 60
+                  ) {
+                    const biterScore = raw + sidePen + Math.min(3, others) * 120;
+                    if (biterScore < biterDist) {
+                      biterDist = biterScore;
+                      busBiter = other;
+                    }
                   }
                   if (
                     hunts &&
                     other.spitsAcid &&
                     (!u.isRanged || u.attackRange <= other.attackRange) &&
-                    raw + crowd < shooterScore &&
+                    raw + crowd + sidePen < shooterScore &&
                     (other.spitting ||
                       Math.hypot(other.x - BUS_CX, (other.y - BUS_CY) * DEPTH_W) <=
                         SIEGE_LEASH + SIEGE_CHARGE_MARGIN)
                   ) {
-                    shooterScore = raw + crowd;
+                    shooterScore = raw + crowd + sidePen;
                     shooterDist = raw;
                     shooter = other;
                   }
@@ -4271,12 +4473,14 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
               // that shooter is their target, however far it stands
               const charge: boolean =
                 !!shooter &&
+                !bestRecalled &&
                 (bestDist > (u.isRanged ? u.attackRange : SIEGE_CHARGE_BUSY) ||
                   !!(closestZ as InternalUnit | null)?.spitsAcid);
               if (charge) {
                 closestZ = shooter;
                 bestDist = shooterDist;
                 bestInZone = false;
+                bestFar = false;
               }
 
               // Tells the rest of the squad which zombie it took (only while it really is on it)
@@ -4287,7 +4491,9 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                   bestDist <= myReach ||
                   (siege ? bestDist < SIEGE_AGGRO : Math.abs((closestZ as InternalUnit).x - u.x) < 210))
                   ? (closestZ as InternalUnit).id
-                  : undefined;
+                  : siege && spreads && busBiter && !u.inTowerId
+                    ? (busBiter as InternalUnit).id // on its way to a zombie that is on the bus
+                    : undefined;
               if (takes !== u.preyId) {
                 if (u.preyId) preyCount.set(u.preyId, (preyCount.get(u.preyId) ?? 1) - 1);
                 if (takes) preyCount.set(takes, (preyCount.get(takes) ?? 0) + 1);
@@ -4595,7 +4801,6 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                   let gy = 0;
                   let spdY = 0.65;
                   if (prey) {
-                    u.guardIdle = 0;
                     const dx = prey.x - u.x;
                     const dy = prey.y - u.y;
                     u.facing = dx >= 0 ? 1 : -1;
@@ -4623,9 +4828,9 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                       if (Math.abs(dy) > 6) gy = Math.sign(dy);
                     }
                   } else {
-                    // Nothing to fight: walk back to its post on the ring around the bus
+                    // Nothing to fight: walk back to its post on its side of the ring around the bus
                     if (u.guardX === undefined || u.guardY === undefined) {
-                      const np = pickGuardPost(u.isRanged) ?? { x: u.x, y: u.y };
+                      const np = guardPostIn(u.guardSec ?? guardSector(u.x, u.y), u.isRanged);
                       u.guardX = np.x;
                       u.guardY = np.y;
                     }
@@ -4643,8 +4848,10 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                   if (gx !== 0 || gy !== 0) {
                     const nx = u.x + gx * u.speed * dt;
                     const ny = u.y + gy * u.speed * spdY * dt;
-                    // Never chases far from the bus it is defending (except to reach a shooter)
-                    if (charge || fromBus(nx, ny) <= SIEGE_LEASH || fromBus(nx, ny) <= fromBus(u.x, u.y)) {
+                    // Never chases far from the bus it is defending (except to reach a shooter, or
+                    // out to an infected that is still on its way: that far and no farther)
+                    const leash = prey && bestFar ? SIEGE_SORTIE.range + 30 : SIEGE_LEASH;
+                    if (charge || fromBus(nx, ny) <= leash || fromBus(nx, ny) <= fromBus(u.x, u.y)) {
                       u.x = nx;
                       u.y = ny;
                     } else {
@@ -4653,19 +4860,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                   } else {
                     // Holding the post: stands still looking out (or at whatever is coming)
                     u.animTime -= dt;
-                    if (!prey) {
-                      u.facing = u.x >= BUS_CX ? 1 : -1;
-                      // After a quiet while it moves to a side of the bus that needs it more
-                      u.guardIdle = (u.guardIdle ?? 0) + dt;
-                      if (u.guardIdle >= 4) {
-                        u.guardIdle = 0;
-                        const np = pickGuardPost(u.isRanged, u);
-                        if (np) {
-                          u.guardX = np.x;
-                          u.guardY = np.y;
-                        }
-                      }
-                    }
+                    if (!prey) u.facing = u.x >= BUS_CX ? 1 : -1;
                   }
                 } else {
                   u.state = 'march';
