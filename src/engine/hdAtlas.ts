@@ -707,6 +707,105 @@ export function getUnitAtlas(subType: SurvivorType | ZombieType): UnitPartAtlas 
       inkedCircle(tctx, 9.2, 9.2, 2.4, '#a3e635', '#ecfccb');
       break;
     }
+
+    case 'kamikaze': {
+      skinColor = '#8aa37a';
+      shirtColor = '#44403c';
+      pantColor = '#292524';
+      scale = 0.98;
+      inkedRoundRect(hctx, 7.2, 7.4, 10.2, 10.4, 4.2, skinColor, '#b7cfa6', '#51683f');
+      drawZombieEyes(hctx, 10.4, 12.0, '#fb923c');
+      // Singed hair and a manic grin
+      hctx.fillStyle = '#1c1917';
+      hctx.fillRect(7.6, 6.4, 9.4, 2.2);
+      hctx.fillStyle = '#fef3c7';
+      hctx.fillRect(11.2, 15.2, 5.6, 1.4);
+      // Dynamite vest: dark harness, three red sticks, a blinking detonator
+      inkedRoundRect(tctx, 6.4, 4.6, 11.2, 13.4, 3.2, '#44403c', '#78716c', '#1c1917');
+      for (let k = 0; k < 3; k++) {
+        inkedRoundRect(tctx, 7.4 + k * 3.2, 7.2, 2.6, 7.6, 1, '#dc2626', '#fca5a5', '#7f1d1d', 0.9);
+      }
+      tctx.fillStyle = '#fde047';
+      tctx.fillRect(7.4, 9.8, 9, 1.2);
+      inkedCircle(tctx, 12, 16.2, 1.5, '#f97316', '#fef08a', 0.8);
+      break;
+    }
+
+    case 'leaper': {
+      skinColor = '#93a889';
+      shirtColor = '#134e4a';
+      pantColor = '#1f2937';
+      scale = 0.92;
+      widthFactor = 0.84;
+      inkedRoundRect(hctx, 7.6, 7.6, 9.6, 10, 4.2, skinColor, '#c3d6b8', '#55694b');
+      drawZombieEyes(hctx, 10.6, 12.2, '#fde047');
+      // Dark hood pulled over the skull, jaw hanging open
+      inkedRoundRect(hctx, 6.2, 4.6, 12, 6.6, 3.4, '#134e4a', '#2dd4bf', '#042f2e');
+      hctx.fillStyle = '#7f1d1d';
+      hctx.fillRect(11.6, 15, 4.6, 2.4);
+      // Lean torso in a torn teal hoodie with a pale stripe
+      inkedRoundRect(tctx, 7.4, 4.8, 9.2, 12.8, 3, '#134e4a', '#14b8a6', '#042f2e');
+      tctx.fillStyle = '#99f6e4';
+      tctx.fillRect(8.6, 8.4, 6.8, 1.2);
+      tctx.fillStyle = '#7f1d1d';
+      tctx.fillRect(12.4, 12.4, 2.6, 3);
+      break;
+    }
+
+    case 'brute': {
+      skinColor = '#7d8f86';
+      shirtColor = '#c2410c';
+      pantColor = '#9a3412';
+      bootColor = '#1c1917';
+      scale = 1.5;
+      widthFactor = 1.55;
+      inkedRoundRect(hctx, 6.2, 7.2, 11.8, 10.6, 4.6, skinColor, '#a9bab1', '#48564f');
+      drawZombieEyes(hctx, 10.4, 11.8, '#f97316');
+      // Heavy brow, broken iron muzzle over the jaw
+      hctx.fillStyle = '#3f4a44';
+      hctx.fillRect(8.2, 9.2, 9.4, 1.6);
+      inkedRoundRect(hctx, 10, 14, 8, 3.8, 1.2, '#52525b', '#a1a1aa', '#18181b', 1);
+      hctx.fillStyle = INK;
+      hctx.fillRect(11.6, 14.6, 0.9, 2.6);
+      hctx.fillRect(13.8, 14.6, 0.9, 2.6);
+      hctx.fillRect(16, 14.6, 0.9, 2.6);
+      // Barrel chest in a ripped orange prison jumpsuit, chain across it
+      inkedRoundRect(tctx, 3.8, 3.6, 16.4, 15.4, 5, '#c2410c', '#fb923c', '#7c2d12');
+      tctx.fillStyle = skinColor;
+      tctx.fillRect(9.4, 5, 5.6, 5.2);
+      tctx.strokeStyle = '#a1a1aa';
+      tctx.lineWidth = 1.6;
+      tctx.setLineDash([2.2, 1.4]);
+      tctx.beginPath();
+      tctx.moveTo(5, 6);
+      tctx.lineTo(19, 16.5);
+      tctx.stroke();
+      tctx.setLineDash([]);
+      tctx.fillStyle = '#18181b';
+      tctx.fillRect(6, 13.2, 6.4, 2.6);
+      break;
+    }
+
+    case 'screamer': {
+      skinColor = '#c9d3c4';
+      shirtColor = '#e7e5e4';
+      pantColor = '#a8a29e';
+      scale = 1.02;
+      widthFactor = 0.92;
+      inkedRoundRect(hctx, 7.2, 7.4, 10.2, 10.6, 4.4, skinColor, '#eef2ec', '#8a9684');
+      drawZombieEyes(hctx, 10.4, 11.6, '#e879f9');
+      // Long black hair down the back, mouth torn wide open in a scream
+      inkedRoundRect(hctx, 4.6, 4.2, 9.4, 15.4, 3.6, '#18181b', '#3f3f46', '#09090b');
+      inkedRoundRect(hctx, 7, 4.4, 10.6, 4.2, 2.2, '#18181b', '#3f3f46', '#09090b');
+      inkedRoundRect(hctx, 12, 14, 4.6, 4.6, 2, '#450a0a', '#7f1d1d', undefined, 0.9);
+      // Stained hospital gown
+      inkedRoundRect(tctx, 6.6, 4.6, 10.8, 14, 3.2, '#e7e5e4', '#ffffff', '#a8a29e');
+      tctx.fillStyle = '#7f1d1d';
+      tctx.fillRect(10.4, 5.4, 4.4, 4.6);
+      tctx.fillStyle = 'rgba(127, 29, 29, 0.55)';
+      tctx.fillRect(8.2, 13, 3, 3.6);
+      break;
+    }
   }
 
   const entry: UnitPartAtlas = {

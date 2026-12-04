@@ -1822,7 +1822,14 @@ export function renderUnitSprite(
     // 7-NODE ARTICULATED HUMANOID / ZOMBIE RIG (4x Supersampled Parts)
     // ===============================================================
     const isMoving = unit.state === 'march' || unit.state === 'spawning' || !!unit.moving;
-    const walkFreq = unit.subType === 'runner' ? 16 : isSurvivor ? 12 : 8.5;
+    const walkFreq =
+      unit.subType === 'runner' || unit.subType === 'kamikaze' || unit.subType === 'leaper'
+        ? 16
+        : unit.subType === 'brute'
+        ? 6
+        : isSurvivor
+        ? 12
+        : 8.5;
     const stride = isMoving ? Math.sin(unit.animTime * walkFreq) : 0;
     const bob = isMoving ? Math.abs(Math.cos(unit.animTime * walkFreq)) * 1.6 : Math.sin(time * 3.5 + unit.x) * 0.5;
     const heroWeapon = unit.isHero ? unit.heroWeapon : undefined;
@@ -1951,6 +1958,18 @@ export function renderUnitSprite(
       ctx.beginPath();
       ctx.arc(0, -2, 13 + Math.sin(time * 24) * 2, 0, Math.PI * 2);
       ctx.stroke();
+    }
+
+    // Screamer: the shock rings of her howl
+    if (unit.subType === 'screamer' && unit.hp > 0) {
+      for (let k = 0; k < 2; k++) {
+        const ph = (time * 1.4 + k * 0.5) % 1;
+        ctx.strokeStyle = `rgba(232, 121, 249, ${(0.65 * (1 - ph)).toFixed(3)})`;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.arc(5, -10, 5 + ph * 15, -0.95, 0.95);
+        ctx.stroke();
+      }
     }
 
     // 5. Front Arm + Weapon + Combat FX
@@ -2094,7 +2113,9 @@ export function renderUnitSprite(
   if (isDying || unit.isGhost) return;
 
   const topOffset =
-    unit.subType === 'juggernaut' || unit.subType === 'bloated'
+    unit.subType === 'brute'
+      ? 56
+      : unit.subType === 'juggernaut' || unit.subType === 'bloated'
       ? 42
       : unit.subType === 'hound' || unit.subType === 'zombie_dog'
       ? 29
@@ -2366,6 +2387,13 @@ export function renderDynamicLightmap(
       drawLightHalo(lctx, u.x * 0.5, (u.y - TESLA_TIP_Z) * 0.5, u.state === 'attack' ? 34 : 18, `rgba(56, 189, 248, ${a})`);
     } else if (u.subType === 'crit_zombie') {
       drawLightHalo(lctx, u.x * 0.5, (u.y - 16) * 0.5, 14, 'rgba(239, 68, 68, 0.20)');
+    } else if (u.subType === 'kamikaze' && u.state !== 'dying') {
+      // The detonator blinks faster and faster
+      if (Math.sin(time * 14 + u.x) > 0) {
+        drawLightHalo(lctx, u.x * 0.5, (u.y - 14) * 0.5, 10, 'rgba(249, 115, 22, 0.45)');
+      }
+    } else if (u.subType === 'screamer' && u.state !== 'dying') {
+      drawLightHalo(lctx, u.x * 0.5, (u.y - 16) * 0.5, 16, 'rgba(232, 121, 249, 0.22)');
     }
   }
 

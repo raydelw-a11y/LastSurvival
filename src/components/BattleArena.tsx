@@ -25,6 +25,7 @@ import {
   SIEGE,
   getFortressCoins,
   getFortressHordeSize,
+  getFortressScale,
   getMissionEnemyCount,
   getMissionHordeCount,
   HERO_WEAPONS,
@@ -148,6 +149,16 @@ interface InternalUnit extends RenderUnit {
   recallId?: string;
   /** Ranged zombie: it is standing still, firing at something in its range. */
   spitting?: boolean;
+  /** Zombie Bomb: blows itself up on its first hit. */
+  suicide?: boolean;
+  /** Leaper: vaults over barrels and sandbag walls. */
+  leapsWalls?: boolean;
+  /** Screamer: the infected this close to her move and bite faster. */
+  screamRadius?: number;
+  /** Zombie: speed and bite cooldown before a Screamer's howl, and whether one is driving it now. */
+  baseSpeed?: number;
+  baseCooldown?: number;
+  hasted?: boolean;
   /** Barracks: the troop it is training (BARRACKS_UNITS[0] by default). */
   produces?: SurvivorType;
   /** Barracks: switched on (training) or off by the player. */
@@ -197,6 +208,33 @@ const SIEGE_CHARGE_BUSY = 46;
  *  the player who wants more to kill. `size` grows by `perSector`; they come in bursts of `burst`
  *  every `every` seconds, and the button rests for `cooldown` seconds */
 const CALL_HORDE = { size: 8, perSector: 2, burst: 3, every: 0.7, cooldown: 15 };
+/** SIEGE: which way the next sandbag wall is laid ('auto' = by the side of the bus it is on). */
+type WallTurn = 'auto' | 'flat' | 'deep';
+const WALL_TURNS: WallTurn[] = ['auto', 'flat', 'deep'];
+const WALL_TURN_LABEL: Record<WallTurn, string> = {
+  auto: '🔄 Auto',
+  flat: '↔ Horizontal',
+  deep: '↕ Vertical',
+};
+/**
+ * Sandbag wall footprint: gap kept to the bus and half its length laid sideways / in depth; and
+ * the span between its end piles (long way, in depth, across) inside which another pile is a
+ * wall doubled up rather than one standing next to it.
+ */
+const WALL = { gap: 16, halfLong: 76, halfDeep: 62, spanLong: 60, spanDeep: 52, spanThin: 13 };
+/** SCREAMER: what her howl does to the infected within earshot (speed and bite cooldown). */
+const SCREAM = { speed: 1.4, bite: 0.75 };
+/** FORTRESS: the elite infected that take the place of the rank and file as the hordes go by. */
+const FORTRESS_ELITES: ZombieType[] = [
+  'armored',
+  'armored',
+  'crit_zombie',
+  'crit_zombie',
+  'bloated',
+  'leaper',
+  'kamikaze',
+  'brute',
+];
 /** Survivors spread out over the enemies instead of all mobbing the nearest one: every squad mate
  *  already on a zombie makes it look this much farther away (counting up to `max` of them). A zombie
  *  already in reach always beats one that is not */
@@ -385,7 +423,8 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
   const WORLD_HEIGHT = field.h;
   const ROAD_Y_MIN = field.yMin;
   const ROAD_Y_MAX = field.yMax;
-  const ZOOM = field.zoom;
+  // FORTRESS is a long defence built all around: the camera pulls back further to watch it
+  const ZOOM = field.zoom * (fortress ? FORTRESS.zoomOut : 1);
   /** World px that fit on screen at this zoom. */
   const VIEW_W = LOGICAL_WIDTH / ZOOM;
   const VIEW_H = LOGICAL_HEIGHT / ZOOM;
@@ -414,12 +453,12 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     return { px, py, d: Math.hypot(x - px, y - py) };
   };
   /** SIEGE: (x, y) moved to the nearest edge of the bus footprint if it is inside it. */
-  const outOfBus = (x: number, y: number, margin = 0) => {
+  const outOfBus = (x: number, y: number, margin = 0, marginY = margin) => {
     if (!siege) return { x, y };
     const x0 = BUS_RECT.x0 - margin;
     const x1 = BUS_RECT.x1 + margin;
-    const y0 = BUS_RECT.y0 - margin;
-    const y1 = BUS_RECT.y1 + margin;
+    const y0 = BUS_RECT.y0 - marginY;
+    const y1 = BUS_RECT.y1 + marginY;
     if (x <= x0 || x >= x1 || y <= y0 || y >= y1) return { x, y };
     const dl = x - x0;
     const dr = x1 - x;
@@ -487,10 +526,52 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     }
     return outOfBus(clampN(x, 40, WORLD_WIDTH - 40), clampN(y, ROAD_Y_MIN + 14, ROAD_Y_MAX - 6), 16);
   };
-  /** SIEGE: a sandbag wall is laid sideways when it shields the bus from the north or the south. */
-  const wallIsFlat = (x: number, y: number) =>
-    siege &&
-    Math.max(0, Math.abs(y - BUS_CY) - 41) > Math.max(0, Math.abs(x - BUS_CX) - 83);
+  /** SIEGE: a sandbag wall centred on (x, y), moved clear of the bus along its whole length. */
+  const wallSpot = (x: number, y: number, flat: boolean) =>
+    flat ? outOfBus(x, y, WALL.halfLong, WALL.gap) : outOfBus(x, y, WALL.gap, WALL.halfDeep);
+  /** Sandbag piles already standing inside the span of a wall laid this way at `p`. */
+  const wallOverlap = (p: { x: number; y: number }, flat: boolean) => {
+    let n = 0;
+    for (const o of simRef.current.obstacles) {
+      if (o.type !== 'sandbags') continue;
+      if (
+        Math.abs(o.x - p.x) <= (flat ? WALL.spanLong : WALL.spanThin) &&
+        Math.abs(o.y - p.y) <= (flat ? WALL.spanThin : WALL.spanDeep)
+      ) {
+        n++;
+      }
+    }
+    return n;
+  };
+  /**
+   * SIEGE: where a sandbag wall goes for a tap at (x, y) and which way it is laid — sideways
+   * (`flat`) to shield the bus from the north or the south, in depth to shield its ends. `turn`
+   * is the player's choice; on 'auto' the side of the bus the tap is on decides:
+   *  - above or below the bus (within its length) → sideways; level with it → in depth;
+   *  - on the bus itself → like its nearest edge;
+   *  - off a corner both make sense, so it is laid the way that adds wall instead of doubling
+   *    one that already stands there; with nothing to go by, whichever the tap is further out in.
+   * The wall is then kept clear of the bus along its whole length, whatever its direction.
+   */
+  const placeWall = (x: number, y: number, turn: WallTurn) => {
+    if (!siege) return { ...clampPlacement(x, y), flat: false };
+    const cx = clampN(x, 40, WORLD_WIDTH - 40);
+    const cy = clampN(y, ROAD_Y_MIN + 14, ROAD_Y_MAX - 6);
+    let flat: boolean;
+    if (turn !== 'auto') {
+      flat = turn === 'flat';
+    } else {
+      const ex = Math.abs(cx - BUS_CX) - (BUS_RECT.x1 - BUS_RECT.x0) / 2;
+      const ey = Math.abs(cy - BUS_CY) - (BUS_RECT.y1 - BUS_RECT.y0) / 2;
+      flat = ey > ex;
+      if (ex > 0 && ey > 0) {
+        const doubledFlat = wallOverlap(wallSpot(cx, cy, true), true);
+        const doubledDeep = wallOverlap(wallSpot(cx, cy, false), false);
+        if (doubledFlat !== doubledDeep) flat = doubledFlat < doubledDeep;
+      }
+    }
+    return { ...wallSpot(cx, cy, flat), flat };
+  };
   /** SIEGE: the defenders hold a ring around the bus, split in sectors. */
   const GUARD_SECTORS = 8;
   const guardSector = (x: number, y: number) => {
@@ -682,6 +763,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
   const [draggingItem, setDraggingItem] = useState<TacticalItemType | null>(null);
   // Turret / Tesla Coil chosen from the deck, waiting for the player to tap where to install it
   const [placingUnit, setPlacingUnit] = useState<SurvivorType | null>(null);
+  const [wallTurn, setWallTurn] = useState<WallTurn>('auto');
   // HERO: weapon in hand, ammo HUD, respawn countdown, weapon menu & controls hint
   const [heroWeapon, setHeroWeaponState] = useState<HeroWeaponType>(loadHeroWeapon);
   const [heroAmmoHud, setHeroAmmoHud] = useState<{ ammo: number; mag: number; reloading: boolean }>({
@@ -789,6 +871,10 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     mouseLogical: { x: 360, y: 228, insideRoad: false },
     draggingItem: null as TacticalItemType | null,
     placingUnit: null as SurvivorType | null,
+    /** SIEGE: which way the player wants the next sandbag wall ('auto' = by its side of the bus). */
+    wallTurn: 'auto' as WallTurn,
+    /** Pointer that is pressing the battlefield to choose where the armed structure goes. */
+    placePointer: null as number | null,
     lightningArcs: [] as RenderLightningArc[],
     acidBlobs: [] as AcidBlob[],
     acidPools: [] as (RenderAcidPool & { dps: number })[],
@@ -1203,10 +1289,9 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       const tier = (mission.campaignTier || mission.id) + (ultra ? ULTRA.tierBonus : 0);
       const missionScale = 1 + Math.max(0, tier - 1) * 0.032;
       // FORTRESS: every horde that has arrived makes the infected tougher, meaner and a bit faster
-      const fortHordes = fortress ? simRef.current.fortressHorde : 0;
-      const scaledMaxHp = Math.round(
-        cfg.baseHp * missionScale * (ultra ? ULTRA.zombieHp : 1) * (1 + fortHordes * FORTRESS.hpPerHorde)
-      );
+      const fort = getFortressScale(fortress ? simRef.current.fortressHorde : 0);
+      const scaledMaxHp = Math.round(cfg.baseHp * missionScale * (ultra ? ULTRA.zombieHp : 1) * fort.hp);
+      const zSpeed = cfg.speed * (0.93 + Math.random() * 0.14) * (ultra ? ULTRA.zombieSpeed : 1) * fort.speed;
       const initialHp = Math.max(12, Math.round(scaledMaxHp * hpScale));
 
       const zUnit: InternalUnit = {
@@ -1223,16 +1308,15 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         hp: initialHp,
         ghostHp: initialHp,
         maxHp: scaledMaxHp,
-        damage: Math.round(
-          cfg.baseDamage * (ultra ? ULTRA.zombieDamage : 1) * (1 + fortHordes * FORTRESS.damagePerHorde)
-        ),
-        speed:
-          cfg.speed *
-          (0.93 + Math.random() * 0.14) *
-          (ultra ? ULTRA.zombieSpeed : 1) *
-          Math.min(FORTRESS.maxSpeed, 1 + fortHordes * FORTRESS.speedPerHorde),
+        damage: Math.round(cfg.baseDamage * (ultra ? ULTRA.zombieDamage : 1) * fort.damage),
+        speed: zSpeed,
+        baseSpeed: zSpeed,
         attackRange: cfg.attackRange,
         attackCooldown: cfg.attackCooldown,
+        baseCooldown: cfg.attackCooldown,
+        suicide: cfg.suicide,
+        leapsWalls: cfg.leapsWalls,
+        screamRadius: cfg.screamRadius,
         attackTimer: 0,
         isRanged: false,
         pellets: 1,
@@ -1260,7 +1344,15 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         critMultiplier: cfg.critMultiplier,
         explodesOnDeath: cfg.explodesOnDeath,
         rageReward: cfg.rageReward,
-        courageDropChance: cfg.courageDropChance,
+        // FORTRESS: the dead leave less courage behind as the hordes go by
+        courageDropChance:
+          cfg.courageDropChance *
+          (fortress
+            ? Math.max(
+                FORTRESS.courageDropFloor,
+                1 - simRef.current.fortressHorde * FORTRESS.courageDropPerHorde
+              )
+            : 1),
         state: isEmerging ? 'emerging' : 'march',
         animTime: Math.random() * 3,
         attackProgress: 0,
@@ -1272,7 +1364,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         facing: siege && spawnX < BUS_CX ? 1 : -1,
       };
       simRef.current.units.push(zUnit);
-      if (cfg.isFlying) soundFX.playFlyerScreech();
+      if (cfg.isFlying || cfg.screamRadius) soundFX.playFlyerScreech();
       if (type === 'zombie_rex') {
         // The ground shakes before anyone sees it
         const sim = simRef.current;
@@ -1457,17 +1549,21 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
           spawnY = door.py + ((post.y - door.py) / out) * 8;
         }
       }
+      let wallFlat = false;
       if (cfg.placeable && customX !== undefined) {
-        const spot = clampPlacement(customX, spawnY);
+        const spot = cfg.isBarrier
+          ? placeWall(customX, spawnY, sim.wallTurn)
+          : { ...clampPlacement(customX, spawnY), flat: false };
         spawnX = spot.x;
         spawnY = spot.y;
+        wallFlat = spot.flat;
       }
 
       if (cfg.isBarrier) {
         // Sandbag wall: four piles stacked in depth that ground zombies must break through
         const segHp = Math.max(30, Math.round(hp / BARRICADE_SEGMENT_OFFSETS.length));
         const groupId = `wall_${Date.now()}_${Math.random()}`;
-        const flat = wallIsFlat(spawnX, spawnY);
+        const flat = wallFlat;
         for (const off of BARRICADE_SEGMENT_OFFSETS) {
           sim.obstacles.push({
             id: `sand_${Date.now()}_${Math.random()}`,
@@ -1842,6 +1938,14 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     setPlacingUnit(null);
   }, []);
 
+  /** SIEGE: turns the sandbag wall being placed (auto → sideways → in depth → auto). */
+  const turnWall = useCallback(() => {
+    const sim = simRef.current;
+    const next = WALL_TURNS[(WALL_TURNS.indexOf(sim.wallTurn) + 1) % WALL_TURNS.length];
+    sim.wallTurn = next;
+    setWallTurn(next);
+  }, []);
+
   /** 1st tap on a Turret / Tesla card arms placement; the next tap on the road installs it. */
   const selectPlaceableUnit = useCallback(
     (type: SurvivorType) => {
@@ -1915,6 +2019,8 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
           : undefined;
       if (hotkeyUnit) {
         activateUnit(hotkeyUnit);
+      } else if (key === 'v' && siege && simRef.current.placingUnit === 'barricade') {
+        turnWall(); // V: turn the sandbag wall being placed
       } else if (key === 'z' || key === 'c' || key === 'g') {
         // Z / C / G: melee / ranged / thrown — press again to cycle inside the category
         const cat: HeroWeaponCategory = key === 'z' ? 'melee' : key === 'c' ? 'ranged' : 'thrown';
@@ -2200,6 +2306,11 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       jumpCameraToMinimap(coords.sx, coords.sy);
       return;
     }
+    if (sim.placePointer === e.pointerId) {
+      // Sliding the finger moves the outline of the structure being placed
+      sim.mouseLogical = { x: coords.x, y: coords.y, insideRoad: true };
+      return;
+    }
     const pend = sim.heroJoyPending;
     if (pend && pend.pointerId === e.pointerId) {
       // SIEGE: the finger slid, so this press is the joystick (anchored where it went down)
@@ -2231,6 +2342,31 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
   const handleCanvasPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const sim = simRef.current;
     if (sim.minimapPointer === e.pointerId) sim.minimapPointer = null;
+    if (sim.placePointer === e.pointerId) {
+      // The finger lifted: install the armed structure there (over the top HUD = not yet)
+      sim.placePointer = null;
+      const up = getLogicalCoords(e.clientX, e.clientY);
+      const type = sim.placingUnit;
+      if (type && e.type !== 'pointercancel' && up.sy >= 72) {
+        sim.mouseLogical = { x: up.x, y: up.y, insideRoad: true };
+        sim.placingUnit = null;
+        setPlacingUnit(null);
+        if (SURVIVOR_CONFIGS[type].isTower) {
+          // WATCHTOWER: one card, two towers side by side around the chosen spot
+          const built = sim.units.length;
+          deploySurvivor(type, false, up.x - TOWER_PAIR_OFFSET, up.y);
+          if (sim.units.length > built) {
+            // The twin is part of the same card: hand back what the first one just charged
+            sim.courage += SURVIVOR_CONFIGS[type].cost;
+            sim.unitCooldowns[type] = 0;
+            deploySurvivor(type, false, up.x + TOWER_PAIR_OFFSET, up.y);
+          }
+        } else {
+          deploySurvivor(type, false, up.x, up.y);
+        }
+      }
+      return;
+    }
     if (sim.heroJoy.pointerId === e.pointerId) {
       sim.heroJoy = { active: false, pointerId: -1, ox: 0, oy: 0, dx: 0, dy: 0 };
     }
@@ -2380,26 +2516,14 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       return;
     }
 
-    // Install the armed Turret / Tesla Coil / structure exactly where the player tapped
+    // Armed Turret / Tesla Coil / structure: the press shows its outline under the finger, which
+    // can still be slid to the exact spot; it is installed where the finger lifts (a plain tap
+    // or click installs it right there)
     if (sim.placingUnit) {
       if (coords.sy >= 72) {
-        const type = sim.placingUnit;
         sim.mouseLogical = { x: coords.x, y: coords.y, insideRoad: true };
-        sim.placingUnit = null;
-        setPlacingUnit(null);
-        if (SURVIVOR_CONFIGS[type].isTower) {
-          // WATCHTOWER: one card, two towers side by side around the tapped spot
-          const built = sim.units.length;
-          deploySurvivor(type, false, coords.x - TOWER_PAIR_OFFSET, coords.y);
-          if (sim.units.length > built) {
-            // The twin is part of the same card: hand back what the first one just charged
-            sim.courage += SURVIVOR_CONFIGS[type].cost;
-            sim.unitCooldowns[type] = 0;
-            deploySurvivor(type, false, coords.x + TOWER_PAIR_OFFSET, coords.y);
-          }
-        } else {
-          deploySurvivor(type, false, coords.x, coords.y);
-        }
+        sim.placePointer = e.pointerId;
+        capture();
       }
       return;
     }
@@ -2569,6 +2693,22 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       (ultra ? ULTRA.maxZombiesBonus : 0);
     // FORTRESS raises this cap a little with every horde
     let maxActiveZombies = maxActiveBase;
+
+    /** Enemy variety unlocked along the campaign, and by the hordes of FORTRESS (dogs → ... → screamers). */
+    const unlockedExtras = (): ZombieType[] => {
+      // ULTRA unleashes the classic extra types from the very first mission
+      const vTier = tier + (fortress ? simRef.current.fortressHorde : 0);
+      const out: ZombieType[] = [];
+      if (ultra || vTier >= 3) out.push('zombie_dog');
+      if (ultra || vTier >= 4) out.push('zombie_raptor');
+      if (ultra || vTier >= 5) out.push('acid_spitter');
+      if (vTier >= 5) out.push('kamikaze');
+      if (vTier >= 6) out.push('leaper');
+      if (ultra || vTier >= 7) out.push('flyer');
+      if (vTier >= 8) out.push('brute');
+      if (vTier >= 9) out.push('screamer');
+      return out;
+    };
 
     /** Director spawns draw from the mission's enemy budget; returns false once it is spent. */
     const spawnB = (type: ZombieType, x?: number, y?: number) => {
@@ -3032,20 +3172,45 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
               sim.hordeToSpawn = getFortressHordeSize(mission, sim.fortressHorde);
               maxActiveZombies =
                 maxActiveBase +
-                Math.min(FORTRESS.maxZombiesBonusCap, sim.fortressHorde * FORTRESS.maxZombiesPerHorde);
+                Math.min(
+                  FORTRESS.maxZombiesBonusCap,
+                  Math.round(sim.fortressHorde * FORTRESS.maxZombiesPerHorde)
+                );
               sim.hordeTriggered = true;
               setHordeTriggered(true);
               soundFX.playSiren();
               sim.screenShake = 10;
               sim.hordeBurstTimer = 1.6;
+              // A boss leads every few hordes: a Colossus early on, a zombie T-Rex once they are
+              // deep enough, with more Colossi at its side the further it goes
+              const bossHorde = sim.fortressHorde % FORTRESS.bossEvery === 0;
+              if (bossHorde) {
+                const deep = tier + sim.fortressHorde >= 12;
+                const escort = Math.min(4, Math.floor(sim.fortressHorde / 10)) + (deep ? 0 : 1);
+                const lead: ZombieType[] = deep ? ['zombie_rex'] : [];
+                for (let b = 0; b < escort; b++) lead.push('brute');
+                lead.forEach((bt, b) => {
+                  if (siege) spawnZombie(bt);
+                  else spawnZombie(bt, sim.barricadeX - 46 - b * 22);
+                });
+              }
               addFloatingText(
-                `☠️ ¡HORDA ${sim.fortressHorde}! ☠️`,
+                bossHorde ? `👹 ¡HORDA ${sim.fortressHorde}: JEFE! 👹` : `☠️ ¡HORDA ${sim.fortressHorde}! ☠️`,
                 sim.camX + 360 * TAP,
                 sim.camY + 160 * TAP,
                 30,
                 '#ef4444',
                 true
               );
+              addFloatingText(
+                `Infectados ×${getFortressScale(sim.fortressHorde).hp.toFixed(1)} de vida`,
+                sim.camX + 360 * TAP,
+                sim.camY + 186 * TAP,
+                20,
+                '#fca5a5',
+                true
+              );
+              syncFortressHud();
             } else if (sim.hordeTriggered && sim.hordeToSpawn <= 0) {
               // The whole horde is on the road: the countdown to the next one starts now
               sim.hordeTriggered = false;
@@ -3085,17 +3250,31 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
             sim.hordeBurstTimer -= dt;
             if (sim.hordeBurstTimer <= 0 && aliveNow < maxActiveZombies + 14) {
               sim.hordeBurstTimer = 0.9;
-              const hordePool: ZombieType[] = [...mission.zombiePool, 'runner', 'armored', 'crit_zombie'];
-              // FORTRESS unlocks the nastier infected as the hordes go by
-              const vTier = tier + (fortress ? sim.fortressHorde : 0);
-              if (ultra || vTier >= 3) hordePool.push('zombie_dog');
-              if (ultra || vTier >= 4) hordePool.push('zombie_raptor');
-              if (ultra || vTier >= 5) hordePool.push('acid_spitter');
-              if (ultra || vTier >= 7) hordePool.push('flyer');
-              const burst = Math.min(sim.hordeToSpawn, 3 + Math.floor(Math.random() * 2) + (ultra ? 1 : 0));
+              // (FORTRESS unlocks the nastier infected as the hordes go by)
+              const hordePool: ZombieType[] = [
+                ...mission.zombiePool,
+                'runner',
+                'armored',
+                'crit_zombie',
+                ...unlockedExtras(),
+              ];
+              // FORTRESS: a growing share of every horde is elite instead of rank and file
+              const eliteShare = fortress
+                ? Math.min(FORTRESS.eliteCap, sim.fortressHorde * FORTRESS.elitePerHorde)
+                : 0;
+              const burst = Math.min(
+                sim.hordeToSpawn,
+                3 +
+                  Math.floor(Math.random() * 2) +
+                  (ultra ? 1 : 0) +
+                  (fortress ? Math.min(3, Math.floor(sim.fortressHorde / 4)) : 0)
+              );
               for (let i = 0; i < burst; i++) {
                 sim.hordeToSpawn -= 1;
-                const hType = hordePool[Math.floor(Math.random() * hordePool.length)];
+                const hType =
+                  Math.random() < eliteShare
+                    ? FORTRESS_ELITES[Math.floor(Math.random() * FORTRESS_ELITES.length)]
+                    : hordePool[Math.floor(Math.random() * hordePool.length)];
                 if (siege) spawnZombie(hType);
                 else spawnZombie(hType, sim.barricadeX - 10 - i * 16 - Math.random() * 20);
               }
@@ -3176,7 +3355,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
               ? 2.1
               : mission.waveInterval *
                   (ultra ? ULTRA.waveInterval : 1) *
-                  (fortress ? Math.max(0.55, 1 - sim.fortressHorde * 0.04) : 1) *
+                  (fortress ? Math.max(0.4, 1 - sim.fortressHorde * 0.05) : 1) *
                   (0.9 + Math.random() * 0.2) +
                 (isBreather ? 2.2 : 0);
 
@@ -3184,7 +3363,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
             let packSize = sector <= 2 ? 2 : 2 + (Math.random() < 0.45 ? 1 : 0);
             if (isClimax) packSize += 1;
             if (isBreather) packSize = Math.max(1, packSize - 1);
-            if (fortress) packSize += Math.min(3, Math.floor(sim.fortressHorde / 3));
+            if (fortress) packSize += Math.min(6, Math.floor(sim.fortressHorde / 2));
 
             // FORTRESS never runs out of zombies, so its hordes must respect the road cap too
             const roomLeft = sim.hordeTriggered
@@ -3195,13 +3374,8 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
             const finalCount = Math.min(packSize, roomLeft);
 
             // New enemy variety unlocks along the campaign (dogs → spitters → flyers)
-            const extraPool: ZombieType[] = [];
-            // ULTRA unleashes every new enemy type from the very first mission
+            const extraPool = unlockedExtras();
             const vTier = tier + (fortress ? sim.fortressHorde : 0);
-            if (ultra || vTier >= 3) extraPool.push('zombie_dog');
-            if (ultra || vTier >= 4) extraPool.push('zombie_raptor');
-            if (ultra || vTier >= 5) extraPool.push('acid_spitter');
-            if (ultra || vTier >= 7) extraPool.push('flyer');
             // Late campaign / deep Fortress: now and then a zombie T-Rex stomps in with the wave
             const rexRoams = vTier >= 12;
             // SIEGE: the wave splits in small groups, each walking in from its own direction
@@ -3757,6 +3931,40 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
             }
           }
 
+          // SCREAMERS: the infected within earshot of a live one run and bite faster
+          {
+            const howls: InternalUnit[] = [];
+            for (const o of sim.units) {
+              if (
+                o.team === 'zombie' &&
+                o.screamRadius &&
+                o.hp > 0 &&
+                o.state !== 'dying' &&
+                o.state !== 'corpse' &&
+                o.state !== 'emerging'
+              ) {
+                howls.push(o);
+              }
+            }
+            for (const o of sim.units) {
+              if (o.team !== 'zombie' || o.baseSpeed === undefined) continue;
+              let hasted = false;
+              if (!o.screamRadius) {
+                for (const sc of howls) {
+                  if (Math.hypot(o.x - sc.x, (o.y - sc.y) * DEPTH_W) <= (sc.screamRadius ?? 0)) {
+                    hasted = true;
+                    break;
+                  }
+                }
+              }
+              if (hasted !== !!o.hasted) {
+                o.hasted = hasted;
+                o.speed = o.baseSpeed * (hasted ? SCREAM.speed : 1);
+                o.attackCooldown = (o.baseCooldown ?? o.attackCooldown) * (hasted ? SCREAM.bite : 1);
+              }
+            }
+          }
+
           // How many survivors are already on each zombie (kept up to date as each one picks below)
           const preyCount = new Map<string, number>();
           for (const o of sim.units) {
@@ -3940,7 +4148,8 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                 awardCommanderXp(xpGain);
 
                 if (u.explodesOnDeath) {
-                  triggerExplosion(u.x, u.y, 46, 30, false, 55);
+                  // (a Zombie Bomb's blast grows with it; the fat paramedic's is always the same)
+                  triggerExplosion(u.x, u.y, 46, u.suicide ? u.damage : 30, false, 55);
                   u.markedForRemoval = true;
                 } else {
                   u.state = 'dying';
@@ -4885,7 +5094,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
               // Zombie AI (highway: always heading left for the bus; SIEGE: from any side)
               if (!siege) u.facing = -1;
               // Ground zombies must break barrels / sandbag walls; flyers soar over them
-              const blockingBarrel = u.isFlying
+              let blockingBarrel = u.isFlying
                 ? undefined
                 : sim.obstacles.find(
                     (o) =>
@@ -4893,7 +5102,22 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                       Math.abs(o.x - u.x) <= (o.type === 'sandbags' ? 22 : 20) &&
                       Math.abs(o.y - u.y) <= (o.type === 'sandbags' ? 16 : 18)
                   );
+              if (blockingBarrel && u.leapsWalls) {
+                // LEAPER: vaults over it without breaking stride
+                if (u.z <= 0) {
+                  u.vz = 96;
+                  u.z = 0.1;
+                }
+                blockingBarrel = undefined;
+              }
               if (blockingBarrel) {
+                if (u.suicide) {
+                  // ZOMBIE BOMB: goes off against the wall
+                  blockingBarrel.hp -= u.damage * 2;
+                  blockingBarrel.whiteFlashTimer = 0.1;
+                  u.hp = 0;
+                  continue;
+                }
                 if (u.attackTimer <= 0) {
                   u.state = 'attack';
                   u.attackProgress = 0;
@@ -4985,6 +5209,11 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                 Math.abs(closestS.y - u.y) <= 18
               ) {
                 u.facing = closestS.x <= u.x ? -1 : 1;
+                if (u.suicide) {
+                  // ZOMBIE BOMB: its blast does the damage (to everyone around)
+                  u.hp = 0;
+                  continue;
+                }
                 if (u.attackTimer <= 0) {
                   u.state = 'attack';
                   u.attackProgress = 0;
@@ -5050,6 +5279,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                     u.whiteFlashTimer = 0.1;
                     spawnBloodParticles(u.x, u.y, 10, 8);
                   }
+                  if (u.suicide) u.hp = 0; // ZOMBIE BOMB: one blast against the hull
 
                   if (sim.busHp <= 0) {
                     sim.phase = 'defeat';
@@ -5379,7 +5609,10 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
           // (the Watchtower card shows both of its towers)
           const twins = SURVIVOR_CONFIGS[sim.placingUnit].isTower ? [-TOWER_PAIR_OFFSET, TOWER_PAIR_OFFSET] : [0];
           for (const off of twins) {
-            const spot = clampPlacement(sim.mouseLogical.x + off, sim.mouseLogical.y);
+            const spot =
+              sim.placingUnit === 'barricade'
+                ? placeWall(sim.mouseLogical.x, sim.mouseLogical.y, sim.wallTurn)
+                : { ...clampPlacement(sim.mouseLogical.x + off, sim.mouseLogical.y), flat: false };
             renderPlacementGhost(
               ctx,
               sim.placingUnit,
@@ -5387,7 +5620,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
               spot.y,
               SURVIVOR_CONFIGS[sim.placingUnit].attackRange,
               sim.time,
-              sim.placingUnit === 'barricade' && wallIsFlat(spot.x, spot.y)
+              spot.flat
             );
           }
         }
@@ -5565,10 +5798,10 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
             // Road band actually visible between the top HUD and the deck
             const viewTop = siege
               ? roadT(sim.camY) + 0.5
-              : Math.max(mm.y - 1.5, roadT(sim.camY + ROAD_Y_MIN) - 1.5);
+              : Math.max(mm.y - 1.5, roadT(sim.camY + 98 * TAP) - 1.5);
             const viewBot = siege
               ? roadT(sim.camY + VIEW_H) - 0.5
-              : Math.min(mm.y + mm.h + 1.5, roadT(sim.camY + 278) + 1.5);
+              : Math.min(mm.y + mm.h + 1.5, roadT(sim.camY + 278 * TAP) + 1.5);
             ctx.strokeRect(
               toMm(sim.camX) + 0.5,
               viewTop,
@@ -5952,6 +6185,12 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
             🏰 Resistidas: <span className="text-white">{fortressHud.resisted}</span> · 💀{' '}
             <span className="text-white">{fortressHud.kills}</span>
           </div>
+          {fortressHud.horde > 0 && (
+            <div className="text-red-300" title="Vida de los infectados respecto a la primera horda">
+              ⚠️ Infectados ×
+              <span className="text-white">{getFortressScale(fortressHud.horde).hp.toFixed(1)}</span>
+            </div>
+          )}
         </div>
       )}
 
@@ -6212,9 +6451,19 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       {placingUnit && (
         <div className="absolute top-12 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1 rounded-md bg-zinc-950/95 border-2 border-cyan-300 text-[10px] font-bold text-cyan-100 shadow-xl">
           <span>
-            📍 Toca en la carretera dónde instalar la{' '}
+            📍 Toca (o mantén y arrastra) dónde instalar la{' '}
             <strong>{SURVIVOR_CONFIGS[placingUnit].name}</strong>
           </span>
+          {siege && placingUnit === 'barricade' && (
+            <button
+              type="button"
+              onClick={turnWall}
+              className="px-2 py-0.5 rounded bg-cyan-800 hover:bg-cyan-600 text-white text-[10px] font-extrabold cursor-pointer whitespace-nowrap"
+              title="Girar la barricada: automática, horizontal o vertical [V]"
+            >
+              {WALL_TURN_LABEL[wallTurn]}
+            </button>
+          )}
           <button
             type="button"
             onClick={cancelPlacement}

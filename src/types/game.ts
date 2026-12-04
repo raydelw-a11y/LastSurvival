@@ -37,7 +37,11 @@ export type ZombieType =
   | 'flyer'
   | 'acid_spitter'
   | 'zombie_raptor'
-  | 'zombie_rex';
+  | 'zombie_rex'
+  | 'kamikaze'
+  | 'leaper'
+  | 'brute'
+  | 'screamer';
 export type BiomeType = 'forest_highway' | 'farm_crossing' | 'graveyard' | 'junkyard_city';
 
 export interface SurvivorConfig {
@@ -144,6 +148,12 @@ export interface ZombieConfig {
   obstacleMultiplier?: number;
   /** Boss-class enemy: never more than this many alive at once. */
   maxAlive?: number;
+  /** Blows itself up on its first hit (against a survivor, a wall or the bus). */
+  suicide?: boolean;
+  /** Vaults over barrels and sandbag walls instead of stopping to break them. */
+  leapsWalls?: boolean;
+  /** Its howl makes the infected within this many px move and bite faster. */
+  screamRadius?: number;
   description: string;
 }
 
@@ -329,25 +339,50 @@ export const FORTRESS = {
   firstHordeDelay: 40,
   /** Seconds between hordes (counted once a horde has finished arriving). */
   hordeInterval: 36,
-  hordeIntervalStep: 1.2,
-  minHordeInterval: 20,
-  /** Every horde makes the zombies this much stronger. */
-  hpPerHorde: 0.11,
-  damagePerHorde: 0.05,
-  speedPerHorde: 0.012,
-  maxSpeed: 1.3,
+  hordeIntervalStep: 1.5,
+  minHordeInterval: 14,
+  /**
+   * Every horde makes the zombies stronger, and each step is bigger than the last one
+   * (linear + squared term), so the defences the player piles up never outgrow them for long.
+   */
+  hpPerHorde: 0.15,
+  hpPerHordeSq: 0.008,
+  damagePerHorde: 0.06,
+  damagePerHordeSq: 0.002,
+  speedPerHorde: 0.015,
+  maxSpeed: 1.4,
   /** More zombies allowed on the road as the hordes go by. */
-  maxZombiesPerHorde: 1,
-  maxZombiesBonusCap: 14,
+  maxZombiesPerHorde: 1.5,
+  maxZombiesBonusCap: 26,
   hordeBase: 9,
-  hordeGrowth: 3,
-  hordeCap: 70,
+  hordeGrowth: 4,
+  hordeCap: 110,
+  /** Share of every horde that is swapped for elite infected (per horde, up to the cap). */
+  elitePerHorde: 0.04,
+  eliteCap: 0.6,
+  /** Every this many hordes a boss leads the horde. */
+  bossEvery: 5,
+  /** Courage dropped by the dead dwindles with the hordes (down to this share). */
+  courageDropPerHorde: 0.03,
+  courageDropFloor: 0.5,
+  /** The camera pulls back this much further (multiplies the zoom of the battlefield). */
+  zoomOut: 0.8,
   /** Reward: a share of the mission bounty per kill plus a bonus per horde resisted. */
   killShare: 0.6,
   hordeShare: 0.1,
   /** If the bus is destroyed the convoy only keeps this part of the loot. */
   destroyedShare: 0.5,
 } as const;
+
+/** How much tougher, meaner and faster the infected are once `horde` hordes have arrived. */
+export function getFortressScale(horde: number): { hp: number; damage: number; speed: number } {
+  const h = Math.max(0, horde);
+  return {
+    hp: 1 + h * FORTRESS.hpPerHorde + h * h * FORTRESS.hpPerHordeSq,
+    damage: 1 + h * FORTRESS.damagePerHorde + h * h * FORTRESS.damagePerHordeSq,
+    speed: Math.min(FORTRESS.maxSpeed, 1 + h * FORTRESS.speedPerHorde),
+  };
+}
 
 /** How many zombies horde number `horde` (1-based) sends in FORTRESS mode. */
 export function getFortressHordeSize(mission: { campaignTier?: number; id: number }, horde: number): number {
@@ -578,6 +613,10 @@ export const ZOMBIE_XP_REWARD: Record<ZombieType, number> = {
   acid_spitter: 18,
   zombie_raptor: 22,
   zombie_rex: 120,
+  kamikaze: 14,
+  leaper: 16,
+  brute: 45,
+  screamer: 26,
 };
 
 export const SURVIVOR_CONFIGS: Record<SurvivorType, SurvivorConfig> = {
@@ -1449,6 +1488,74 @@ export const ZOMBIE_CONFIGS: Record<ZombieType, ZombieConfig> = {
     maxAlive: 1,
     description:
       'Coloso jurásico reanimado: aplasta barricadas, muerde en área y casi no retrocede. Concéntrale todo el fuego antes de que llegue al autobús.',
+  },
+  kamikaze: {
+    id: 'kamikaze',
+    name: 'Zombi Bomba',
+    baseHp: 40,
+    baseDamage: 30,
+    speed: 56,
+    attackRange: 20,
+    attackCooldown: 0.5,
+    rageReward: 6,
+    courageDropChance: 0.22,
+    critChance: 0,
+    critMultiplier: 1,
+    explodesOnDeath: true,
+    suicide: true,
+    description:
+      'Corre con un chaleco de dinamita y estalla contra lo primero que toca: tropas, barricadas o el autobús. Abátelo de lejos y su explosión se lleva a los suyos.',
+  },
+  leaper: {
+    id: 'leaper',
+    name: 'Saltador',
+    baseHp: 64,
+    baseDamage: 17,
+    speed: 50,
+    attackRange: 20,
+    attackCooldown: 0.7,
+    rageReward: 7,
+    courageDropChance: 0.28,
+    critChance: 0.25,
+    critMultiplier: 1.7,
+    leapsWalls: true,
+    description:
+      'Ágil y nervioso: salta por encima de barricadas y barriles sin detenerse. Las murallas no lo frenan; necesitas tropas o torretas detrás.',
+  },
+  brute: {
+    id: 'brute',
+    name: 'Coloso Zombi',
+    baseHp: 400,
+    baseDamage: 30,
+    speed: 19,
+    attackRange: 24,
+    attackCooldown: 1.3,
+    rageReward: 15,
+    courageDropChance: 0.65,
+    critChance: 0.12,
+    critMultiplier: 1.6,
+    bulletResist: 0.15,
+    cleaveRadius: 22,
+    kbResist: 0.75,
+    obstacleMultiplier: 2,
+    description:
+      'Preso gigante encadenado: lento, casi imposible de empujar, revienta barricadas y golpea en área. Concentra el fuego antes de que alcance tu línea.',
+  },
+  screamer: {
+    id: 'screamer',
+    name: 'Chillona',
+    baseHp: 78,
+    baseDamage: 9,
+    speed: 27,
+    attackRange: 19,
+    attackCooldown: 1.1,
+    rageReward: 10,
+    courageDropChance: 0.45,
+    critChance: 0.1,
+    critMultiplier: 1.4,
+    screamRadius: 150,
+    description:
+      'Su chillido enloquece a los infectados cercanos: corren y muerden más rápido mientras siga viva. Mátala primero.',
   },
 };
 
