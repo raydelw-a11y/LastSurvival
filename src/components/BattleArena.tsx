@@ -155,6 +155,10 @@ interface InternalUnit extends RenderUnit {
   leapsWalls?: boolean;
   /** Screamer: the infected this close to her move and bite faster. */
   screamRadius?: number;
+  /** Infested Bus: how it lets infected out, seconds until the next lot, and its door left open. */
+  vehicle?: { spawnEvery: number; spawnCount: number };
+  spawnTimer?: number;
+  doorTimer?: number;
   /** Zombie: speed and bite cooldown before a Screamer's howl, and whether one is driving it now. */
   baseSpeed?: number;
   baseCooldown?: number;
@@ -222,6 +226,12 @@ const WALL_TURN_LABEL: Record<WallTurn, string> = {
  * wall doubled up rather than one standing next to it.
  */
 const WALL = { gap: 16, halfLong: 76, halfDeep: 62, spanLong: 60, spanDeep: 52, spanThin: 13 };
+/**
+ * INFESTED BUS: its footprint around the middle of its wheels (half its length, how deep it
+ * reaches up the road / down from its wheels — as big as the convoy bus), from which campaign
+ * tier it turns up (once per mission) and which FORTRESS hordes bring one, and its blast.
+ */
+const INFESTED_BUS = { hw: 82, up: 78, down: 4, minTier: 5, fortressFrom: 3, fortressEvery: 3, blast: 120 };
 /** SCREAMER: what her howl does to the infected within earshot (speed and bite cooldown). */
 const SCREAM = { speed: 1.4, bite: 0.75 };
 /** FORTRESS: the elite infected that take the place of the rank and file as the hordes go by. */
@@ -452,6 +462,22 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     const py = clampN(y, BUS_RECT.y0, BUS_RECT.y1);
     return { px, py, d: Math.hypot(x - px, y - py) };
   };
+  /**
+   * Where a zombie is for whoever stands at (px, py): its nearest point. Everyone is a point,
+   * except the Infested Bus, which is as big as a bus.
+   */
+  const bodyPt = (z: InternalUnit, px: number, py: number) =>
+    z.vehicle
+      ? {
+          x: clampN(px, z.x - INFESTED_BUS.hw, z.x + INFESTED_BUS.hw),
+          y: clampN(py, z.y - INFESTED_BUS.up, z.y + INFESTED_BUS.down),
+        }
+      : { x: z.x, y: z.y };
+  /** How far a zombie is from the convoy bus (gap between their footprints for the Infested Bus). */
+  const gapToBus = (z: InternalUnit) => {
+    const p = bodyPt(z, BUS_CX, BUS_CY);
+    return busGap(p.x, p.y).d;
+  };
   /** SIEGE: (x, y) moved to the nearest edge of the bus footprint if it is inside it. */
   const outOfBus = (x: number, y: number, margin = 0, marginY = margin) => {
     if (!siege) return { x, y };
@@ -612,7 +638,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         o.side = s;
         o.busD = Math.hypot(o.x - BUS_CX, (o.y - BUS_CY) * DEPTH_W);
         const w =
-          busGap(o.x, o.y).d <= 60
+          gapToBus(o) <= 60
             ? SIEGE_SIDES.biting
             : Math.hypot(o.x - BUS_CX, (o.y - BUS_CY) / 0.62) < SIEGE_SIDES.nearDist
               ? SIEGE_SIDES.near
@@ -829,6 +855,8 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     fortressHorde: 0,
     fortressResisted: 0,
     fortressHordePending: false,
+    /** Campaign: the mission's Infested Bus has already been sent. */
+    infestedBusSent: false,
     hordeBurstTimer: 0,
     barricadeX: WORLD_WIDTH - 106,
     barricadeShake: 0,
@@ -1269,6 +1297,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
           if (z.team === 'zombie' && z.subType === type && z.hp > 0) alive++;
         }
         if (alive >= cfg.maxAlive) {
+          if (cfg.vehicle) return; // one Infested Bus at a time
           type = 'zombie_raptor';
           cfg = ZOMBIE_CONFIGS[type];
         }
@@ -1317,6 +1346,8 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         suicide: cfg.suicide,
         leapsWalls: cfg.leapsWalls,
         screamRadius: cfg.screamRadius,
+        vehicle: cfg.vehicle,
+        spawnTimer: cfg.vehicle ? 2.5 : undefined,
         attackTimer: 0,
         isRanged: false,
         pellets: 1,
@@ -1365,6 +1396,13 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       };
       simRef.current.units.push(zUnit);
       if (cfg.isFlying || cfg.screamRadius) soundFX.playFlyerScreech();
+      if (cfg.vehicle) {
+        const sim = simRef.current;
+        soundFX.playBusEngineRam();
+        soundFX.playSiren();
+        sim.screenShake = Math.max(sim.screenShake, 8);
+        addFloatingText('🚌 ¡BUS INFESTADO! 🚌', sim.camX + 360 * TAP, sim.camY + 120 * TAP, 30, '#bef264', true);
+      }
       if (type === 'zombie_rex') {
         // The ground shakes before anyone sees it
         const sim = simRef.current;
@@ -1778,8 +1816,9 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       }
 
       sim.units.forEach((u) => {
-        const dx = u.x - x;
-        const dy = (u.y - y) * 1.4;
+        const bp = u.team === 'zombie' ? bodyPt(u, x, y) : u;
+        const dx = bp.x - x;
+        const dy = (bp.y - y) * 1.4;
         const dist = Math.hypot(dx, dy);
         if (dist <= radius) {
           if (u.state === 'corpse') {
@@ -2694,6 +2733,20 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     // FORTRESS raises this cap a little with every horde
     let maxActiveZombies = maxActiveBase;
 
+    /** Campaign: the Infested Bus drives in once this much of the mission's enemy force is left. */
+    const infestedBusAt = Math.round(getMissionEnemyCount(mission, ultra) * 0.55);
+    /** Sends an INFESTED BUS in: from any side in SIEGE, from the far end of a lane on the highway. */
+    const sendInfestedBus = () => {
+      if (siege) spawnZombie('infested_bus');
+      else {
+        spawnZombie(
+          'infested_bus',
+          simRef.current.barricadeX - 10,
+          ROAD_Y_MIN + 140 + Math.random() * (ROAD_Y_MAX - ROAD_Y_MIN - 150)
+        );
+      }
+    };
+
     /** Enemy variety unlocked along the campaign, and by the hordes of FORTRESS (dogs → ... → screamers). */
     const unlockedExtras = (): ZombieType[] => {
       // ULTRA unleashes the classic extra types from the very first mission
@@ -2794,12 +2847,14 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         for (const z of sim.units) {
           if (z.team !== 'zombie' || z.hp <= 0 || z.state === 'corpse' || z.state === 'dying') continue;
           if (!allowFlyers && z.isFlying) continue;
-          const zVisY = z.y - 15 - (z.isFlying ? FLYER_HOVER_Z * 0.7 : 0);
-          const vx = z.x - u.x;
+          // (the Infested Bus is hit anywhere along its hull, which stands ~40 px tall)
+          const zx = z.vehicle ? clampN(u.x, z.x - INFESTED_BUS.hw, z.x + INFESTED_BUS.hw) : z.x;
+          const zVisY = z.vehicle ? z.y - 38 : z.y - 15 - (z.isFlying ? FLYER_HOVER_Z * 0.7 : 0);
+          const vx = zx - u.x;
           const vy = zVisY - gunYManual;
           const t = vx * dirX + vy * dirY; // distance along the shot
           const perp = Math.abs(vx * dirY - vy * dirX); // distance off the line
-          if (t >= -4 && t <= range && perp <= 16 && t < hitT) {
+          if (t >= -4 && t <= range && perp <= (z.vehicle ? 44 : 16) && t < hitT) {
             hitT = t;
             hit = z;
             hitVisY = zVisY;
@@ -2812,7 +2867,8 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       for (const z of sim.units) {
         if (z.team !== 'zombie' || z.hp <= 0 || z.state === 'corpse' || z.state === 'dying') continue;
         if (!allowFlyers && z.isFlying) continue;
-        const d = Math.hypot(z.x - u.x, (z.y - u.y) * 1.2);
+        const zp = bodyPt(z, u.x, u.y);
+        const d = Math.hypot(zp.x - u.x, (zp.y - u.y) * 1.2);
         if (d <= range && d < bestD) {
           bestD = d;
           target = z;
@@ -3194,6 +3250,13 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                   else spawnZombie(bt, sim.barricadeX - 46 - b * 22);
                 });
               }
+              // Every few hordes an Infested Bus drives in with it
+              if (
+                sim.fortressHorde >= INFESTED_BUS.fortressFrom &&
+                sim.fortressHorde % INFESTED_BUS.fortressEvery === 0
+              ) {
+                sendInfestedBus();
+              }
               addFloatingText(
                 bossHorde ? `👹 ¡HORDA ${sim.fortressHorde}: JEFE! 👹` : `☠️ ¡HORDA ${sim.fortressHorde}! ☠️`,
                 sim.camX + 360 * TAP,
@@ -3243,6 +3306,18 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
               '#ef4444',
               true
             );
+          }
+
+          // Campaign (mid campaign on, always in ULTRA): an Infested Bus turns up once the mission's
+          // enemy force is about half spent
+          if (
+            !fortress &&
+            !sim.infestedBusSent &&
+            (ultra || tier >= INFESTED_BUS.minTier) &&
+            sim.enemiesToSpawn <= infestedBusAt
+          ) {
+            sim.infestedBusSent = true;
+            sendInfestedBus();
           }
 
           // FINAL HORDE: bursts of zombies (from the right; from all around in SIEGE) until it is all out
@@ -3703,7 +3778,8 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
               for (const z of sim.units) {
                 if (z.team !== 'zombie' || z.hp <= 0 || z.state === 'corpse' || z.state === 'dying') continue;
                 if (p.hitIds.includes(z.id)) continue;
-                if (Math.abs(z.x - p.x) <= 10 && Math.abs(z.y - p.y) <= 16) {
+                const zp = bodyPt(z, p.x, p.y);
+                if (Math.abs(zp.x - p.x) <= 10 && Math.abs(zp.y - p.y) <= 16) {
                   if (p.kind === 'rocket') {
                     triggerExplosion(p.x, p.y, p.blast, 0, false, p.dmg);
                     done = true;
@@ -3931,6 +4007,8 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
             }
           }
 
+          // INFESTED BUSES on the field this frame (survivors are kept out of their footprint)
+          const vehicles = sim.units.filter((o) => o.vehicle && o.hp > 0);
           // SCREAMERS: the infected within earshot of a live one run and bite faster
           {
             const howls: InternalUnit[] = [];
@@ -4108,6 +4186,21 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
               u.x = Math.max(sim.busX + 102, Math.min(sim.barricadeX - 10, u.x));
               u.y = Math.max(ROAD_Y_MIN, Math.min(ROAD_Y_MAX, u.y));
             }
+            // Nobody walks through an Infested Bus: survivors are shoved to its nearest side
+            if (u.team === 'survivor' && !u.isFlying && !u.inTowerId && !u.isStationary) {
+              for (const v of vehicles) {
+                const x0 = v.x - INFESTED_BUS.hw;
+                const x1 = v.x + INFESTED_BUS.hw;
+                const y0 = v.y - INFESTED_BUS.up;
+                const y1 = v.y + INFESTED_BUS.down;
+                if (u.x <= x0 || u.x >= x1 || u.y <= y0 || u.y >= y1) continue;
+                const m = Math.min(u.x - x0, x1 - u.x, u.y - y0, y1 - u.y);
+                if (m === u.x - x0) u.x = x0;
+                else if (m === x1 - u.x) u.x = x1;
+                else if (m === u.y - y0) u.y = y0;
+                else u.y = y1;
+              }
+            }
 
             if (u.state === 'dying') {
               u.deathProgress = (u.deathProgress ?? 0) + dt / 0.4;
@@ -4147,7 +4240,24 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                 const xpGain = ZOMBIE_XP_REWARD[u.subType as ZombieType] ?? 10;
                 awardCommanderXp(xpGain);
 
-                if (u.explodesOnDeath) {
+                if (u.vehicle) {
+                  // INFESTED BUS: its fuel tank goes up and takes the infected around it along
+                  triggerExplosion(u.x, u.y - 10, INFESTED_BUS.blast, 40, true, 160);
+                  sim.screenShake = Math.max(sim.screenShake, 14);
+                  addFloatingText('¡BUS DESTRUIDO!', u.x, u.y - 70, 30, '#bef264', true);
+                  for (let k = 0; k < 3; k++) {
+                    sim.pickups.push({
+                      id: `pk_${Date.now()}_${Math.random()}`,
+                      kind: 'courage',
+                      amount: 25,
+                      x: u.x + (k - 1) * 36,
+                      y: u.y + 6,
+                      z: 14,
+                      life: 14.0,
+                    });
+                  }
+                  u.markedForRemoval = true;
+                } else if (u.explodesOnDeath) {
                   // (a Zombie Bomb's blast grows with it; the fat paramedic's is always the same)
                   triggerExplosion(u.x, u.y, 46, u.suicide ? u.damage : 30, false, 55);
                   u.markedForRemoval = true;
@@ -4577,7 +4687,8 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                     (other.subType === 'bloated' || other.subType === 'armored')
                       ? -85
                       : 0;
-                  const raw = Math.hypot(other.x - u.x, (other.y - u.y) * DEPTH_W);
+                  const op = bodyPt(other, u.x, u.y);
+                  const raw = Math.hypot(op.x - u.x, (op.y - u.y) * DEPTH_W);
                   const d = raw + priorityBias;
                   const others = spreads
                     ? (preyCount.get(other.id) ?? 0) - (u.preyId === other.id ? 1 : 0)
@@ -4653,7 +4764,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                   if (
                     siege &&
                     (steps <= 1 || others < SIEGE_SIDES.onBiter) &&
-                    busGap(other.x, other.y).d <= 60
+                    gapToBus(other) <= 60
                   ) {
                     const biterScore = raw + sidePen + Math.min(3, others) * 120;
                     if (biterScore < biterDist) {
@@ -4714,12 +4825,13 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
               // melee and cone weapons still have to line up with their target
               const freeAim =
                 siege && u.isRanged && (u.chainTargets > 0 || (u.pellets === 1 && !u.isFlame));
+              const zp = closestZ ? bodyPt(closestZ, u.x, u.y) : null;
               const zInReach =
-                !!closestZ &&
+                !!zp &&
                 (freeAim
-                  ? Math.hypot(closestZ.x - u.x, (closestZ.y - u.y) * DEPTH_W) <= u.attackRange
-                  : Math.abs(closestZ.x - u.x) <= u.attackRange &&
-                    Math.abs(closestZ.y - u.y) <=
+                  ? Math.hypot(zp.x - u.x, (zp.y - u.y) * DEPTH_W) <= u.attackRange
+                  : Math.abs(zp.x - u.x) <= u.attackRange &&
+                    Math.abs(zp.y - u.y) <=
                       (u.isRanged
                         ? u.chainTargets > 0
                           ? 64
@@ -4875,11 +4987,12 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                       }
                       // Cone AoE shot (Shotguns & Flamethrower)
                       sim.units.forEach((z) => {
+                        const zc = bodyPt(z, u.x, u.y);
                         if (
-                          (z.x - u.x) * u.facing >= -6 &&
-                          Math.abs(z.x - u.x) <= u.attackRange + 15 &&
+                          (zc.x - u.x) * u.facing >= -6 &&
+                          Math.abs(zc.x - u.x) <= u.attackRange + 15 &&
                           // (from a tower the cone reaches as deep as the tower lets it aim)
-                          Math.abs(z.y - u.y) <= (u.inTowerId ? 60 : CONE_HALF_DEPTH)
+                          Math.abs(zc.y - u.y) <= (u.inTowerId ? 60 : CONE_HALF_DEPTH)
                         ) {
                           if (u.isFlame && z.state === 'corpse') {
                             z.hp = -999;
@@ -5010,10 +5123,11 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                   let gy = 0;
                   let spdY = 0.65;
                   if (prey) {
-                    const dx = prey.x - u.x;
-                    const dy = prey.y - u.y;
+                    const pp = bodyPt(prey, u.x, u.y);
+                    const dx = pp.x - u.x;
+                    const dy = pp.y - u.y;
                     u.facing = dx >= 0 ? 1 : -1;
-                    const way = u.isFlying ? null : routeAroundBus(u.x, u.y, prey.x, prey.y);
+                    const way = u.isFlying ? null : routeAroundBus(u.x, u.y, pp.x, pp.y);
                     if (way) {
                       const wl = Math.hypot(way.x - u.x, way.y - u.y) || 1;
                       gx = (way.x - u.x) / wl;
@@ -5073,9 +5187,10 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                   }
                 } else {
                   u.state = 'march';
-                  if (closestZ && Math.abs(closestZ.x - u.x) < 210) {
-                    const dx = closestZ.x - u.x;
-                    const dy = closestZ.y - u.y;
+                  const cp = closestZ ? bodyPt(closestZ, u.x, u.y) : null;
+                  if (cp && Math.abs(cp.x - u.x) < 210) {
+                    const dx = cp.x - u.x;
+                    const dy = cp.y - u.y;
                     u.facing = dx >= 0 ? 1 : -1;
                     const stopX = u.isRanged ? u.attackRange * 0.85 : u.attackRange * 0.7;
                     if (Math.abs(dx) > stopX) {
@@ -5093,6 +5208,95 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
             } else {
               // Zombie AI (highway: always heading left for the bus; SIEGE: from any side)
               if (!siege) u.facing = -1;
+              if (u.vehicle) {
+                // INFESTED BUS: lets out a few infected now and then, crushes the walls in its
+                // way and rams the convoy bus once it gets there
+                u.doorTimer = Math.max(0, (u.doorTimer ?? 0) - dt);
+                u.spawnTimer = (u.spawnTimer ?? u.vehicle.spawnEvery) - dt;
+                if (u.spawnTimer <= 0) {
+                  u.spawnTimer = u.vehicle.spawnEvery * (0.85 + Math.random() * 0.3);
+                  let alive = 0;
+                  for (const o of sim.units) if (o.team === 'zombie' && o.hp > 0) alive++;
+                  if (alive < maxActiveZombies + 12) {
+                    u.doorTimer = 1.1;
+                    const n =
+                      u.vehicle.spawnCount + (fortress ? Math.min(3, Math.floor(sim.fortressHorde / 4)) : 0);
+                    const pool: ZombieType[] = [...mission.zombiePool, 'runner'];
+                    const doorX = u.x + u.facing * 26;
+                    for (let k = 0; k < n; k++) {
+                      const t = pool[Math.floor(Math.random() * pool.length)];
+                      spawnZombie(t === 'skeleton' ? 'walker' : t, doorX + (Math.random() - 0.5) * 16, u.y + 10 + k * 6);
+                    }
+                    soundFX.playZombieReanimate();
+                  }
+                }
+                // (it shudders for a moment on every blow and waits, engine running, in between)
+                const ram = (hit: () => void) => {
+                  if (u.attackTimer <= 0) {
+                    u.state = 'attack';
+                    u.attackProgress = 0;
+                    u.attackTimer = u.attackCooldown;
+                    hit();
+                  }
+                };
+                const wall = sim.obstacles.find(
+                  (o) =>
+                    o.type !== 'medkit' &&
+                    o.hp > 0 &&
+                    Math.abs(o.x - u.x) <= INFESTED_BUS.hw + 10 &&
+                    o.y >= u.y - INFESTED_BUS.up - 8 &&
+                    o.y <= u.y + INFESTED_BUS.down + 12
+                );
+                let atBus: boolean;
+                if (siege) {
+                  const gx = Math.max(BUS_RECT.x0 - (u.x + INFESTED_BUS.hw), u.x - INFESTED_BUS.hw - BUS_RECT.x1, 0);
+                  const gy = Math.max(BUS_RECT.y0 - (u.y + INFESTED_BUS.down), u.y - INFESTED_BUS.up - BUS_RECT.y1, 0);
+                  atBus = Math.hypot(gx, gy) <= 6;
+                } else {
+                  atBus = u.x - INFESTED_BUS.hw <= sim.busX + 150;
+                }
+                if (wall) {
+                  // Plows into the wall until it gives
+                  ram(() => {
+                    wall.hp -= u.damage * u.barricadeMultiplier;
+                    wall.whiteFlashTimer = 0.1;
+                    soundFX.playBarricadeBash();
+                    sim.screenShake = Math.max(sim.screenShake, 5);
+                  });
+                } else if (atBus) {
+                  // Rams the convoy bus
+                  ram(() => {
+                    soundFX.playBusEngineRam();
+                    sim.busHp = Math.max(0, sim.busHp - u.damage);
+                    sim.busDamagedEver = true;
+                    sim.screenShake = Math.max(sim.screenShake, 8);
+                    sim.rage = Math.min(100, sim.rage + u.damage * 0.3);
+                    addFloatingText(`-${u.damage}`, BUS_CX, BUS_CY - 30, 26, '#ef4444', true, 'CRASH!');
+                    if (sim.busHp <= 0) {
+                      sim.phase = 'defeat';
+                      soundFX.playExplosion();
+                      setZombiesKilledCount(sim.zombiesKilled);
+                      if (fortress) syncFortressHud();
+                      setBattleResult('defeat');
+                    }
+                  });
+                } else {
+                  u.state = 'march';
+                  if (siege) {
+                    // Straight for the convoy bus, lining its wheels up with the bus's
+                    const dx = BUS_CX - u.x;
+                    const dy = BUS_RECT.y1 - INFESTED_BUS.down - u.y;
+                    const dl = Math.hypot(dx, dy) || 1;
+                    u.x += (dx / dl) * u.speed * dt;
+                    u.y += (dy / dl) * u.speed * 0.8 * dt;
+                    if (Math.abs(dx) > 4) u.facing = dx >= 0 ? 1 : -1;
+                  } else {
+                    u.facing = -1;
+                    u.x -= u.speed * dt;
+                  }
+                }
+                continue;
+              }
               // Ground zombies must break barrels / sandbag walls; flyers soar over them
               let blockingBarrel = u.isFlying
                 ? undefined

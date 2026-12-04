@@ -536,6 +536,7 @@ export function getUnitAtlas(subType: SurvivorType | ZombieType): UnitPartAtlas 
     case 'rex':
     case 'zombie_raptor':
     case 'zombie_rex':
+    case 'infested_bus':
     case 'flyer': {
       // Dinosaurs only take their footprint (shadow width) and overall size from here
       if (subType === 'barracks') widthFactor = 2.7;

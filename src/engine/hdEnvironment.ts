@@ -986,6 +986,238 @@ export function renderArmoredBus(
   }
 }
 
+/**
+ * The INFESTED BUS: an enemy school bus as big as the convoy's, rotten and packed with infected.
+ * (cx, footY) is the middle of its wheels on the ground; `facing` is the way its hood points.
+ */
+export function renderInfestedBus(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  footY: number,
+  facing: number,
+  hp: number,
+  maxHp: number,
+  time: number,
+  flash: boolean,
+  /** Seconds left with the door thrown open (infected spilling out). */
+  doorTimer: number,
+  /** Ramming: the whole hull shudders. */
+  ramming: boolean,
+  /** Draw the health bar and name tag (off for small portraits). */
+  showBar = true
+) {
+  const ratio = Math.max(0, hp / Math.max(1, maxHp));
+  drawSoftShadow(ctx, cx, footY, 88, 11, 0.5);
+
+  ctx.save();
+  ctx.translate(cx, footY);
+  if (ramming) ctx.translate((Math.random() - 0.5) * 2.4, (Math.random() - 0.5) * 1.2);
+  ctx.scale(facing >= 0 ? 1 : -1, 1);
+  // Same frame as the convoy bus: (x, y) is its top-left corner, the hood points to +x
+  const x = -80;
+  const y = -74;
+  const bob = Math.sin(time * 7) * 0.8;
+  const body = flash ? '#ffffff' : '#8a8a3c';
+  const bodyHi = flash ? '#ffffff' : '#a6a659';
+  const bodyLo = flash ? '#e5e5e5' : '#4f4f22';
+
+  // Sickly flickering headlight (the other one is smashed)
+  const flick = 0.18 + Math.abs(Math.sin(time * 11)) * 0.12 * (Math.sin(time * 2.3) > -0.3 ? 1 : 0);
+  const beam = ctx.createLinearGradient(x + 154, y + 56, x + 250, y + 66);
+  beam.addColorStop(0, `rgba(190, 242, 100, ${flick.toFixed(3)})`);
+  beam.addColorStop(1, 'rgba(190, 242, 100, 0)');
+  ctx.fillStyle = beam;
+  ctx.beginPath();
+  ctx.moveTo(x + 154, y + 52 + bob);
+  ctx.lineTo(x + 250, y + 40);
+  ctx.lineTo(x + 250, y + 84);
+  ctx.lineTo(x + 154, y + 62 + bob);
+  ctx.closePath();
+  ctx.fill();
+
+  // Infected clawing out of the torn roof hatch
+  for (let k = 0; k < 3; k++) {
+    const ax = x + 20 + k * 30;
+    const reach = Math.sin(time * 4 + k * 1.7) * 3;
+    ctx.save();
+    ctx.translate(ax, y - 6 + bob);
+    ctx.rotate(-0.5 + k * 0.45 + Math.sin(time * 3 + k) * 0.15);
+    inkedRoundRect(ctx, -2, -14 - reach, 4.4, 15 + reach, 2, '#7c9a6d', '#a3be8c', '#4d6643', 1.1);
+    inkedCircle(ctx, 0.2, -15 - reach, 2.6, '#7c9a6d', '#a3be8c', 1);
+    ctx.restore();
+  }
+  inkedRoundRect(ctx, x + 52, y - 13 + bob, 26, 8, 3, '#3f6212', '#65a30d', '#1a2e05', 1.2);
+  inkedCircle(ctx, x + 59, y - 14 + bob, 5, '#7c9a6d', '#a3be8c', 1.1);
+  inkedCircle(ctx, x + 71, y - 13 + bob, 4.6, '#6d8764', '#95b08b', 1.1);
+  ctx.fillStyle = '#ef4444';
+  ctx.fillRect(x + 57, y - 15.5 + bob, 1.6, 1.6);
+  ctx.fillRect(x + 60.5, y - 15.5 + bob, 1.6, 1.6);
+  ctx.fillRect(x + 69.5, y - 14.5 + bob, 1.6, 1.6);
+  ctx.fillRect(x + 72.5, y - 14.5 + bob, 1.6, 1.6);
+
+  // Rotten roof and chassis (the old yellow paint under grime, rust and slime)
+  inkedRoundRect(ctx, x + 2, y - 7 + bob, 120, 12, 5, body, bodyHi, bodyLo, 1.5);
+  inkedRoundRect(ctx, x, y + bob, 128, 67, 5, body, bodyHi, bodyLo, 1.7);
+  inkedRoundRect(ctx, x + 122, y + 26 + bob, 35, 41, 5, body, bodyHi, bodyLo, 1.7);
+  if (!flash) {
+    ctx.fillStyle = 'rgba(124, 45, 18, 0.75)';
+    for (const [rx, ry, rw, rh] of [
+      [18, 52, 14, 8],
+      [70, 8, 10, 6],
+      [104, 48, 9, 12],
+      [136, 34, 8, 7],
+      [44, 60, 18, 5],
+    ]) {
+      ctx.beginPath();
+      ctx.ellipse(x + rx, y + ry + bob, rw, rh, 0.3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // Green slime dripping down the flanks
+    ctx.fillStyle = 'rgba(77, 124, 15, 0.85)';
+    for (let k = 0; k < 6; k++) {
+      const dx = x + 8 + k * 19;
+      const drip = 6 + ((time * 6 + k * 5) % 12);
+      ctx.fillRect(dx, y + 2 + bob, 3, drip);
+      ctx.beginPath();
+      ctx.arc(dx + 1.5, y + 2 + drip + bob, 2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // Blood smeared over the hood and the side
+    ctx.fillStyle = 'rgba(127, 29, 29, 0.82)';
+    ctx.beginPath();
+    ctx.ellipse(x + 142, y + 44 + bob, 13, 15, -0.3, 0, Math.PI * 2);
+    ctx.ellipse(x + 86, y + 40 + bob, 9, 6, 0.4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Grille stuffed with bones, smashed headlight, spiked plow of rebar and bone
+  inkedRoundRect(ctx, x + 150, y + 33 + bob, 7, 21, 2, '#1c1917', '#44403c');
+  inkedCircle(ctx, x + 154, y + 56 + bob, 3.8, '#d9f99d', '#f7fee7', 1.3);
+  inkedRoundRect(ctx, x + 146, y + 60 + bob, 14, 7.5, 2, '#44403c', '#78716c', '#1c1917');
+  for (const sy of [46, 53, 60]) {
+    ctx.beginPath();
+    ctx.moveTo(x + 157, y + sy + bob);
+    ctx.lineTo(x + 170, y + sy + 2.2 + bob);
+    ctx.lineTo(x + 157, y + sy + 4.4 + bob);
+    ctx.closePath();
+    ctx.fillStyle = sy === 53 ? '#e7e5e4' : '#7f1d1d';
+    ctx.fill();
+    ctx.lineWidth = 1.1;
+    ctx.strokeStyle = INK;
+    ctx.stroke();
+  }
+
+  // Rub-rails
+  ctx.fillStyle = '#18181b';
+  ctx.fillRect(x + 2, y + 33 + bob, 94, 2.2);
+  ctx.fillRect(x + 2, y + 46 + bob, 94, 2.2);
+
+  // Shattered windows full of infected faces glowing green inside
+  for (let k = 0, wx = x + 6; wx <= x + 74; wx += 17, k++) {
+    inkedRoundRect(ctx, wx, y + 8 + bob, 14, 20, 2.5, '#0c0a09', '#1c1917', '#000000', 1.3);
+    ctx.fillStyle = 'rgba(132, 204, 22, 0.22)';
+    ctx.fillRect(wx + 1.5, y + 9.5 + bob, 11, 17);
+    const sway = Math.sin(time * 5 + k * 1.3) * 1.2;
+    const skin = k % 2 === 0 ? '#7c9a6d' : '#6d8764';
+    inkedCircle(ctx, wx + 7 + sway, y + 17 + bob, 4.4, skin, '#a3be8c', 1);
+    ctx.fillStyle = '#ef4444';
+    ctx.fillRect(wx + 4.6 + sway, y + 15.6 + bob, 1.6, 1.6);
+    ctx.fillRect(wx + 8 + sway, y + 15.6 + bob, 1.6, 1.6);
+    // Cracks
+    ctx.strokeStyle = 'rgba(214, 211, 209, 0.55)';
+    ctx.lineWidth = 0.8;
+    ctx.beginPath();
+    ctx.moveTo(wx + 2, y + 10 + bob);
+    ctx.lineTo(wx + 6, y + 14 + bob);
+    ctx.lineTo(wx + 4, y + 20 + bob);
+    ctx.moveTo(wx + 6, y + 14 + bob);
+    ctx.lineTo(wx + 12, y + 12 + bob);
+    ctx.stroke();
+    // An arm flopping out of every other window
+    if (k % 2 === 1) {
+      ctx.save();
+      ctx.translate(wx + 7, y + 27 + bob);
+      ctx.rotate(0.25 + Math.sin(time * 3.5 + k) * 0.25);
+      inkedRoundRect(ctx, -1.8, 0, 3.8, 13, 1.6, skin, '#a3be8c', '#4d6643', 1);
+      ctx.restore();
+    }
+  }
+
+  // Door: thrown open with a green glow when the infected pour out
+  const doorOpen = doorTimer > 0;
+  inkedRoundRect(
+    ctx,
+    x + 96,
+    y + 8 + bob,
+    20,
+    55,
+    2.5,
+    doorOpen ? '#1a2e05' : '#3f3f1a',
+    doorOpen ? '#84cc16' : '#6b6b2c',
+    '#0c0a09',
+    1.4
+  );
+  if (doorOpen) {
+    const glow = ctx.createLinearGradient(x + 98, y + 10, x + 114, y + 60);
+    glow.addColorStop(0, 'rgba(217, 249, 157, 0.95)');
+    glow.addColorStop(1, 'rgba(77, 124, 15, 0.95)');
+    ctx.fillStyle = glow;
+    ctx.fillRect(x + 99, y + 11 + bob, 14, 49);
+    inkedCircle(ctx, x + 106, y + 30 + bob, 4.6, '#6d8764', '#95b08b', 1);
+    inkedRoundRect(ctx, x + 102, y + 34 + bob, 8, 16, 2, '#475569', '#64748b', '#1e293b', 1);
+  }
+
+  // Tires: one blown flat, rims eaten by rust
+  for (const [i, wx] of [x + 30, x + 134].entries()) {
+    const flat = i === 0;
+    ctx.save();
+    ctx.translate(wx, y + 65 + (flat ? 3 : 0));
+    ctx.scale(1, flat ? 0.78 : 1);
+    inkedCircle(ctx, 0, 0, 13, '#18181b', '#3f3f46', 1.7);
+    inkedCircle(ctx, 0, 0, 7.2, '#78350f', '#a16207', 1.3);
+    inkedCircle(ctx, 0, 0, 2.6, '#292524');
+    ctx.restore();
+  }
+
+  // Toxic exhaust
+  const smokePhase = (time * 14) % 24;
+  ctx.fillStyle = ratio < 0.4 ? 'rgba(12, 10, 9, 0.66)' : 'rgba(77, 124, 15, 0.38)';
+  ctx.beginPath();
+  ctx.arc(x + 132, y + 4 - smokePhase, 6.5, 0, Math.PI * 2);
+  ctx.arc(x + 126, y - 8 - smokePhase * 1.1, 8.2, 0, Math.PI * 2);
+  ctx.fill();
+  // Burning when nearly wrecked
+  if (ratio < 0.35 && !flash) {
+    for (let k = 0; k < 3; k++) {
+      const fh = 8 + Math.sin(time * 18 + k * 2) * 3;
+      ctx.fillStyle = k % 2 ? 'rgba(249, 115, 22, 0.85)' : 'rgba(253, 224, 71, 0.85)';
+      ctx.beginPath();
+      ctx.ellipse(x + 132 + k * 7, y + 22 + bob - fh / 2, 3.4, fh / 2, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
+
+  if (!showBar) return;
+  // Health bar and name tag over the roof (never mirrored)
+  const barW = 96;
+  const barX = cx - barW / 2;
+  const barY = footY - 104;
+  inkedRoundRect(ctx, barX, barY, barW, 7, 2.5, '#09090b');
+  if (ratio > 0) {
+    inkedRoundRect(ctx, barX + 1, barY + 1, Math.max(3, (barW - 2) * ratio), 5, 1.8, '#dc2626', '#fca5a5');
+  }
+  ctx.save();
+  ctx.font = '800 7px "Chakra Petch", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.lineWidth = 2.4;
+  ctx.strokeStyle = INK;
+  ctx.strokeText('🚌 BUS INFESTADO', cx, barY - 3);
+  ctx.fillStyle = '#bef264';
+  ctx.fillText('🚌 BUS INFESTADO', cx, barY - 3);
+  ctx.restore();
+}
+
 export function renderBarricade(
   ctx: CanvasRenderingContext2D,
   x: number,

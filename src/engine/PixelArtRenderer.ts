@@ -8,6 +8,7 @@ import {
   renderBarricade,
   renderBiomeBackground,
   renderForegroundLeftProps,
+  renderInfestedBus,
   renderOilDrumHD,
   ROAD_Y_MAX,
   ROAD_Y_MIN,
@@ -47,6 +48,8 @@ export interface RenderUnit {
   heroOutfit?: HeroOutfitType;
   /** Hero: gun pitch in radians (+ = down), for 360° aiming. */
   heroAim?: number;
+  /** Infested Bus: seconds left with its door open (letting infected out). */
+  doorTimer?: number;
   id: string;
   team: 'survivor' | 'zombie';
   subType: SurvivorType | ZombieType;
@@ -1710,6 +1713,24 @@ export function renderUnitSprite(
   const z = unit.z;
   const isSurvivor = unit.team === 'survivor';
   const flash = unit.whiteFlashTimer > 0;
+  if (unit.subType === 'infested_bus') {
+    // A whole vehicle: drawn by its own renderer (with its wide health bar)
+    if (unit.state === 'dying') return;
+    renderInfestedBus(
+      ctx,
+      x,
+      y,
+      unit.facing,
+      unit.hp,
+      unit.maxHp,
+      time,
+      flash,
+      unit.doorTimer ?? 0,
+      unit.state === 'attack',
+      !unit.isGhost
+    );
+    return;
+  }
   const atlas = unit.isHero ? getHeroAtlas(unit.heroOutfit) : getUnitAtlas(unit.subType);
 
   // Player Direct Control Ring
@@ -2561,6 +2582,13 @@ export function renderCharacterPreview(
   if (subType === 'barricade') {
     drawSandbagPile(ctx, 2, -8);
     drawSandbagPile(ctx, 2, 0);
+    ctx.restore();
+    return;
+  }
+  if (subType === 'infested_bus') {
+    // A whole bus in a small portrait
+    ctx.scale(0.21, 0.21);
+    renderInfestedBus(ctx, -4, 6, -1, 1, 1, 0, false, 0, false, false);
     ctx.restore();
     return;
   }

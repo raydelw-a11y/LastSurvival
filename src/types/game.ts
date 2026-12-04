@@ -41,7 +41,8 @@ export type ZombieType =
   | 'kamikaze'
   | 'leaper'
   | 'brute'
-  | 'screamer';
+  | 'screamer'
+  | 'infested_bus';
 export type BiomeType = 'forest_highway' | 'farm_crossing' | 'graveyard' | 'junkyard_city';
 
 export interface SurvivorConfig {
@@ -154,6 +155,11 @@ export interface ZombieConfig {
   leapsWalls?: boolean;
   /** Its howl makes the infected within this many px move and bite faster. */
   screamRadius?: number;
+  /**
+   * A vehicle as big as the convoy bus: it drives slowly on the base, crushing walls, and lets
+   * `spawnCount` infected out of its door every `spawnEvery` seconds.
+   */
+  vehicle?: { spawnEvery: number; spawnCount: number };
   description: string;
 }
 
@@ -617,6 +623,7 @@ export const ZOMBIE_XP_REWARD: Record<ZombieType, number> = {
   leaper: 16,
   brute: 45,
   screamer: 26,
+  infested_bus: 150,
 };
 
 export const SURVIVOR_CONFIGS: Record<SurvivorType, SurvivorConfig> = {
@@ -1556,6 +1563,27 @@ export const ZOMBIE_CONFIGS: Record<ZombieType, ZombieConfig> = {
     screamRadius: 150,
     description:
       'Su chillido enloquece a los infectados cercanos: corren y muerden más rápido mientras siga viva. Mátala primero.',
+  },
+  infested_bus: {
+    id: 'infested_bus',
+    name: 'Bus Infestado',
+    baseHp: 1500,
+    baseDamage: 32,
+    speed: 9,
+    attackRange: 10,
+    attackCooldown: 2,
+    rageReward: 35,
+    courageDropChance: 1,
+    critChance: 0,
+    critMultiplier: 1,
+    bulletResist: 0.3,
+    explodesOnDeath: true,
+    kbResist: 1,
+    obstacleMultiplier: 3,
+    maxAlive: 1,
+    vehicle: { spawnEvery: 6.5, spawnCount: 2 },
+    description:
+      'Un autobús escolar podrido y lleno de infectados: avanza despacio hacia tu bus, aplasta barricadas y suelta zombis por la puerta sin parar. Destrúyelo antes de que embista: al reventar arrasa todo a su alrededor.',
   },
 };
 
