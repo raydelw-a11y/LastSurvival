@@ -121,6 +121,18 @@ export function tpsProject(cam: TpsCam, x: number, y: number, h = 0): TpsPoint |
   return { sx: cam.cx + l * s, sy: cam.cy - yc * s, s, z: zc };
 }
 
+/** The world point (x, y, height) that projects to screen (sx, sy) at camera depth `zc` (inverse of tpsProject). */
+export function tpsUnproject(cam: TpsCam, sx: number, sy: number, zc: number): { x: number; y: number; h: number } {
+  const s = cam.f / zc;
+  const l = (sx - cam.cx) / s;
+  const yc = (cam.cy - sy) / s;
+  const d = zc * cam.cos + yc * cam.sin;
+  const up = -zc * cam.sin + yc * cam.cos;
+  const dx = d * cam.fx - l * cam.fz;
+  const dz = d * cam.fz + l * cam.fx;
+  return { x: cam.x + dx, y: (cam.z + dz) / cam.depthW, h: cam.h + up };
+}
+
 /** Depth of a world point in front of the camera (negative behind it). */
 export function tpsDepth(cam: TpsCam, x: number, y: number): number {
   const dx = x - cam.x;

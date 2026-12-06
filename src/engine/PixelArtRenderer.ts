@@ -65,6 +65,10 @@ export interface RenderUnit {
   view?: 'front' | 'back' | 'back34';
   /** THIRD PERSON: horizontal squash of the creatures, machines and vehicles turned toward / away from the camera. */
   viewSquash?: number;
+  /** Hide the "TÚ" marker (third person: the camera follows the hero anyway). */
+  noMarker?: boolean;
+  /** Hero: where the tip of its gun was drawn last (canvas pixels), so shots leave from it. */
+  muzzleOut?: { x: number; y: number } | null;
   /** Infested Bus: seconds left with its door open (letting infected out). */
   doorTimer?: number;
   id: string;
@@ -1733,6 +1737,12 @@ interface FacingRig {
   isRanged: boolean;
 }
 
+/** Notes on the unit where (x, y) of the current drawing frame lands on the canvas (its gun tip). */
+function markMuzzle(ctx: CanvasRenderingContext2D, unit: RenderUnit, x: number, y: number) {
+  const p = ctx.getTransform().transformPoint(new DOMPoint(x, y));
+  unit.muzzleOut = { x: p.x, y: p.y };
+}
+
 /** Muzzle flash: a burst at (x, y), bigger when it points at the camera. */
 function drawMuzzleBurst(ctx: CanvasRenderingContext2D, x: number, y: number, r: number) {
   ctx.fillStyle = '#fb923c';
@@ -1816,6 +1826,7 @@ function renderFacingHumanoid(ctx: CanvasRenderingContext2D, unit: RenderUnit, a
       } else {
         // gun raised forward: seen from behind it points up past the right shoulder
         const tip = weapon(shX - 0.8, shY + 1.5, reloading ? -0.7 : -1.32, 0.6);
+        if (unit.isHero) markMuzzle(ctx, unit, tip.x, tip.y);
         if (attacking && p < 0.4) drawMuzzleBurst(ctx, tip.x, tip.y - 1, 2.6);
         if (unit.subType === 'flamethrower' && attacking) flame(tip.x, tip.y - 2, false);
       }
@@ -1886,6 +1897,7 @@ function renderFacingHumanoid(ctx: CanvasRenderingContext2D, unit: RenderUnit, a
     } else {
       // gun aimed at the camera: short, muzzle toward us, both hands on it
       const tip = weapon(1.2, shY + 6.5, reloading ? 1.35 : 1.05, 0.42);
+      if (unit.isHero) markMuzzle(ctx, unit, tip.x, tip.y);
       arm(shX, shY, 0.62, 5.6);
       arm(-shX, shY, -0.75, 6.4);
       inkedCircle(ctx, tip.x, tip.y, 1.5, '#18181b', undefined, 0.8);
@@ -1945,6 +1957,7 @@ export function renderUnitSprite(
     return;
   }
   const atlas = unit.isHero ? getHeroAtlas(unit.heroOutfit) : getUnitAtlas(unit.subType);
+  if (unit.isHero) unit.muzzleOut = null;
 
   // Player Direct Control Ring
   if (unit.isPlayerControlled && unit.state !== 'corpse' && unit.state !== 'dying') {
@@ -2252,6 +2265,10 @@ export function renderUnitSprite(
           }
         }
 
+        if (heroCfg && heroCfg.category === 'ranged') {
+          const big = heroWeapon === 'bazooka' || heroWeapon === 'shotgun' || heroWeapon === 'launcher' || heroWeapon === 'sniper';
+          markMuzzle(ctx, unit, big ? 31 : 27.5, -0.5);
+        }
         // Hero firearm muzzle flash (bow and dual pistols handle their own)
         if (
           heroCfg &&
@@ -2440,8 +2457,8 @@ export function renderUnitSprite(
     );
   }
 
-  // "TÚ" marker over the player's hero
-  if (unit.isHero) {
+  // "TÚ" marker over the player's hero (not in third person: it is the one the camera follows)
+  if (unit.isHero && !unit.noMarker) {
     const my = y - z - topOffset - 20 + Math.sin(time * 5) * 1.5;
     ctx.save();
     ctx.fillStyle = '#facc15';

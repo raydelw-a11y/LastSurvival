@@ -819,17 +819,24 @@ export function renderArmoredBus(
   billFiringTimer: number,
   spikedBumper: boolean,
   weldedArmor: boolean,
-  doorOpenTimer: number
+  doorOpenTimer: number,
+  /**
+   * THIRD PERSON: draw only the bus itself (no shadow, headlight beam or health bar), for the
+   * sides of its 3D model; `mirrorText` keeps the lettering readable on a mirrored side.
+   */
+  opts?: { bodyOnly?: boolean; mirrorText?: boolean }
 ) {
   const x = busX;
   const y = busY;
   const engineBob = Math.sin(time * 16) * 0.65;
   const ratio = Math.max(0, hp / Math.max(1, maxHp));
+  const bodyOnly = !!opts?.bodyOnly;
 
-  drawSoftShadow(ctx, x + 80, y + 74, 88, 11, 0.48);
+  if (!bodyOnly) drawSoftShadow(ctx, x + 80, y + 74, 88, 11, 0.48);
 
   // Volumetric Warm Headlight Beam
   ctx.save();
+  if (bodyOnly) ctx.globalAlpha = 0;
   const beamGrad = ctx.createLinearGradient(x + 154, y + 56, x + 280, y + 66);
   beamGrad.addColorStop(0, 'rgba(254, 240, 138, 0.38)');
   beamGrad.addColorStop(1, 'rgba(254, 240, 138, 0)');
@@ -873,8 +880,17 @@ export function renderArmoredBus(
   ctx.fillRect(x + 2, y + 46 + engineBob, 94, 2.2);
   ctx.fillStyle = '#18181b';
   ctx.font = '800 6.2px "Chakra Petch", sans-serif';
-  ctx.textAlign = 'left';
-  ctx.fillText('BOARD OF EDUCATION', x + 5, y + 42 + engineBob);
+  if (opts?.mirrorText) {
+    ctx.save();
+    ctx.translate(x + 5 + 47, 0);
+    ctx.scale(-1, 1);
+    ctx.textAlign = 'center';
+    ctx.fillText('BOARD OF EDUCATION', 0, y + 42 + engineBob);
+    ctx.restore();
+  } else {
+    ctx.textAlign = 'left';
+    ctx.fillText('BOARD OF EDUCATION', x + 5, y + 42 + engineBob);
+  }
 
   // Welded Steel Hull Armor
   if (weldedArmor) {
@@ -975,6 +991,7 @@ export function renderArmoredBus(
     ctx.fill();
   }
 
+  if (bodyOnly) return;
   // Crisp Bus Integrity Bar above hood
   const barW = 56;
   const barX = x + 106;
@@ -1004,10 +1021,12 @@ export function renderInfestedBus(
   /** Ramming: the whole hull shudders. */
   ramming: boolean,
   /** Draw the health bar and name tag (off for small portraits). */
-  showBar = true
+  showBar = true,
+  /** THIRD PERSON: only the bus itself (no shadow or headlight beam), for the sides of its 3D model. */
+  bodyOnly = false
 ) {
   const ratio = Math.max(0, hp / Math.max(1, maxHp));
-  drawSoftShadow(ctx, cx, footY, 88, 11, 0.5);
+  if (!bodyOnly) drawSoftShadow(ctx, cx, footY, 88, 11, 0.5);
 
   ctx.save();
   ctx.translate(cx, footY);
@@ -1024,7 +1043,7 @@ export function renderInfestedBus(
   // Sickly flickering headlight (the other one is smashed)
   const flick = 0.18 + Math.abs(Math.sin(time * 11)) * 0.12 * (Math.sin(time * 2.3) > -0.3 ? 1 : 0);
   const beam = ctx.createLinearGradient(x + 154, y + 56, x + 250, y + 66);
-  beam.addColorStop(0, `rgba(190, 242, 100, ${flick.toFixed(3)})`);
+  beam.addColorStop(0, `rgba(190, 242, 100, ${(bodyOnly ? 0 : flick).toFixed(3)})`);
   beam.addColorStop(1, 'rgba(190, 242, 100, 0)');
   ctx.fillStyle = beam;
   ctx.beginPath();

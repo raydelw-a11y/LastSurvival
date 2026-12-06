@@ -75,6 +75,7 @@ import {
   BARRICADE_FLAT_SPACING,
 } from '../engine/PixelArtRenderer';
 import { FieldGeom, getBakedBiomeCanvas, NORMAL_FIELD, SIEGE_FIELD } from '../engine/hdEnvironment';
+import { drawTpsBus, drawTpsBusBar, TPS_BUS, TpsBusState } from '../engine/tpsBus';
 import {
   drawTpsSky,
   makeTpsCam,
@@ -86,6 +87,7 @@ import {
   tpsHorizon,
   tpsProject,
   tpsScreenToGround,
+  tpsUnproject,
 } from '../engine/thirdPerson';
 import { MuteButton } from './MuteButton';
 import { getHeroWeaponArt } from '../engine/hdAtlas';
@@ -1054,7 +1056,8 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
      *  camera, and when the mouse was last let go (so that Esc does not also pause). */
     tpYaw: -Math.PI / 2,
     tpElev: TPS.elev as number,
-    tpHeroFacing: 1 as 1 | -1,
+    /** THIRD PERSON: where the hero's gun tip was drawn last (screen point and its camera depth). */
+    tpMuzzle: null as null | { sx: number; sy: number; zc: number; t: number },
     tpFocusX: siege ? BUS_RECT.x1 + 24 : 0,
     tpFocusY: siege ? BUS_CY + 12 : 0,
     tpTargetId: null as string | null,
@@ -3436,7 +3439,11 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       const range = Math.min(w.range, TPS_VIEW.range);
       /** A point `d` along the shot, on the ground (world coordinates). */
       const at = (d: number) => ({ x: u.x + dx * d, y: u.y + (dz * d) / DEPTH_W });
-      const muzzle = at(12);
+      // Shots leave from the tip of the gun as it is drawn (else a little ahead of the hero)
+      const tm = sim.tpMuzzle && sim.time - sim.tpMuzzle.t < 0.3 ? sim.tpMuzzle : null;
+      const tip = tm ? tpsUnproject(tpsCam(), tm.sx, tm.sy, tm.zc) : null;
+      const muzzle = tip ? { x: tip.x, y: tip.y } : at(12);
+      const muzzleZ = tip ? clampN(tip.h, 4, 90) : HERO_MUZZLE_Z;
       const hit = (z: InternalUnit, dmg: number, knock: number, sub?: string) => {
         heroHit(z, dmg, knock, dx, sub);
         z.vy += (dz * knock) / DEPTH_W;
@@ -3450,7 +3457,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
           sim.tracers[i].tp = {
             x1: muzzle.x,
             y1: muzzle.y,
-            z1: HERO_MUZZLE_Z,
+            z1: muzzleZ,
             x2: ex + (spread ? (Math.random() - 0.5) * 30 : 0),
             y2: ey + (spread ? (Math.random() - 0.5) * 20 : 0),
             z2: ez + (spread ? (Math.random() - 0.5) * 16 : 0),
@@ -3500,7 +3507,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
           kind: w.projectile,
           x: muzzle.x,
           y: muzzle.y,
-          z: HERO_MUZZLE_Z,
+          z: muzzleZ,
           vx: dx * speed,
           vy: (dz * speed) / DEPTH_W,
           dmg: Math.round(base),
@@ -4041,32 +4048,44 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         const z = tpsDepth(cam, x, y);
         if (z > TPS.near) items.push({ z, draw });
       };
-      // The convoy bus (seen end-on it is drawn a little narrower, and mirrored from the far side)
-      add(BUS_CX, BUS_CY, seeThrough(BUS_CX, BUS_CY, () =>
-        billboard(
-          BUS_CX,
-          BUS_CY,
-          () => {
-            ctx.save();
-            ctx.translate(BUS_CX - (sim.busX + 80), BUS_CY - (sim.busY + 74));
-            renderArmoredBus(
-              ctx,
-              sim.busX,
-              sim.busY,
-              sim.busHp,
-              sim.maxBusHp,
-              sim.time,
-              sim.billShotTimer,
-              sim.billFiringVisual,
-              liveProgress.spikedBumper,
-              liveProgress.weldedArmor,
-              sim.doorOpenTimer
-            );
-            ctx.restore();
-          },
-          flip * (Math.abs(cam.fz) + Math.abs(cam.fx) * 0.74)
-        )
-      ));
+      // BUSES as 3D models (sides, front, back, roof) with their shadow and health bar
+      const busBars: { at: { sx: number; sy: number; s: number }; st: TpsBusState }[] = [];
+      const drawBus = (st: TpsBusState) => {
+        const hw = (TPS_BUS.nose - TPS_BUS.back) / 2 + 6;
+        const mid = st.cx + (st.dir * (TPS_BUS.nose + TPS_BUS.back)) / 2;
+        const hd = (TPS_BUS.width / 2 + 7) / DEPTH_W;
+        ctx.save();
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.32)';
+        if (
+          groundPath([
+            { x: mid - hw, y: st.cy - hd },
+            { x: mid + hw, y: st.cy - hd },
+            { x: mid + hw, y: st.cy + hd },
+            { x: mid - hw, y: st.cy + hd },
+          ])
+        ) {
+          ctx.fill();
+        }
+        ctx.restore();
+        const at = drawTpsBus(ctx, cam, DEPTH_W, st);
+        if (at) busBars.push({ at, st });
+      };
+      const convoy: TpsBusState = {
+        kind: 'convoy',
+        cx: BUS_CX,
+        cy: BUS_CY,
+        dir: 1,
+        hp: sim.busHp,
+        maxHp: sim.maxBusHp,
+        time: sim.time,
+        flash: false,
+        door: sim.doorOpenTimer,
+        ramming: false,
+        billFiring: sim.billFiringVisual,
+        spiked: !!liveProgress.spikedBumper,
+        welded: !!liveProgress.weldedArmor,
+      };
+      add(BUS_CX, BUS_CY, seeThrough(BUS_CX, BUS_CY, () => drawBus(convoy)));
       // ANGLES: every unit turns the way it walks (the hero: toward its sight, or the way the camera
       // looks; a fighter: toward its prey) and is drawn from the side of it the camera sees — the
       // back, three-quarters from behind, the side, or the front. Creatures, machines and the
@@ -4153,14 +4172,38 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
               if (TPS_NOT_HUMAN.has(u.subType)) u.viewSquash = v.squash;
               else u.view = v.band === 0 ? 'back' : v.band === 1 ? 'back34' : v.band === 3 ? 'front' : undefined;
             }
-            if (u.isHero) u.heroAim = heroPitch(u);
+            if (u.isHero) {
+              u.heroAim = heroPitch(u);
+              u.noMarker = true;
+            }
             renderUnitSprite(ctx, u, sim.time);
             u.facing = f0;
             u.heroAim = a0;
             u.view = undefined;
             u.viewSquash = undefined;
           });
-        add(u.x, u.y, u.vehicle ? seeThrough(u.x, u.y, drawU) : drawU);
+        if (u.vehicle) {
+          // The Infested Bus: a 3D model like the convoy's (its footprint reaches back from its wheels)
+          if (u.state === 'dying') continue;
+          const st: TpsBusState = {
+            kind: 'infested',
+            cx: u.x,
+            cy: u.y - INFESTED_BUS.up / 2,
+            dir: u.facing >= 0 ? 1 : -1,
+            hp: u.hp,
+            maxHp: u.maxHp,
+            time: sim.time,
+            flash: u.whiteFlashTimer > 0,
+            door: u.doorTimer ?? 0,
+            ramming: u.state === 'attack',
+            billFiring: 0,
+            spiked: true,
+            welded: false,
+          };
+          add(st.cx, st.cy, seeThrough(st.cx, st.cy, () => drawBus(st)));
+          continue;
+        }
+        add(u.x, u.y, drawU);
       }
       if (heads.size > sim.units.length + 60) {
         const live = new Set(sim.units.map((u) => u.id));
@@ -4196,6 +4239,15 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       for (const g of ghosts) add(g.x, g.y, g.draw);
       items.sort((a, b) => b.z - a.z);
       for (const it of items) it.draw();
+      for (const bb of busBars) drawTpsBusBar(ctx, bb.at, bb.st);
+      // The hero's gun tip on screen, turned back into a point in the world (shots leave from it)
+      if (heroU && heroU.muzzleOut) {
+        const m = ctx.getTransform().invertSelf().transformPoint(new DOMPoint(heroU.muzzleOut.x, heroU.muzzleOut.y));
+        const hp = tpsProject(cam, heroU.x, heroU.y, HERO_MUZZLE_Z);
+        sim.tpMuzzle = hp ? { sx: m.x, sy: m.y, zc: hp.z, t: sim.time } : null;
+      } else {
+        sim.tpMuzzle = null;
+      }
 
       // Bullet tracers and Tesla arcs (from about chest height)
       const TH = 15;
@@ -5078,6 +5130,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
             const stepY = p.vy * dt;
             p.x += stepX;
             p.y += stepY;
+            if (thirdPerson) p.z += (18 - p.z) * Math.min(1, dt * 3);
             p.traveled += Math.hypot(stepX, stepY * (thirdPerson ? DEPTH_W : 1));
             collectPickupsOnSegment(p.x - stepX, p.y - stepY, p.x, p.y);
             // Flies until it hits a zombie or leaves the battlefield
