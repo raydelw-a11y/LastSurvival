@@ -220,12 +220,19 @@ const WALL_TURN_LABEL: Record<WallTurn, string> = {
   flat: '↔ Horizontal',
   deep: '↕ Vertical',
 };
-/**
- * Sandbag wall footprint: gap kept to the bus and half its length laid sideways / in depth; and
- * the span between its end piles (long way, in depth, across) inside which another pile is a
- * wall doubled up rather than one standing next to it.
- */
-const WALL = { gap: 16, halfLong: 76, halfDeep: 62, spanLong: 60, spanDeep: 52, spanThin: 13 };
+/** Sandbag wall footprint: gap kept to the bus and half its length laid sideways / in depth. */
+const WALL = {
+  gap: 16,
+  halfLong: 76,
+  halfDeep: 62,
+  /** How far off a standing wall's line a tap still counts as "in line" (and snaps onto it). */
+  lineUp: 22,
+  /** How far from a standing wall (centre to centre) the next one still carries on from it. */
+  nextLong: 175,
+  nextDeep: 150,
+  /** Off a corner, this close to the diagonal the outline keeps the way it was showing. */
+  keepTurn: 14,
+};
 /**
  * INFESTED BUS: its footprint around the middle of its wheels (half its length, how deep it
  * reaches up the road / down from its wheels — as big as the convoy bus), from which campaign
@@ -555,46 +562,77 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
   /** SIEGE: a sandbag wall centred on (x, y), moved clear of the bus along its whole length. */
   const wallSpot = (x: number, y: number, flat: boolean) =>
     flat ? outOfBus(x, y, WALL.halfLong, WALL.gap) : outOfBus(x, y, WALL.gap, WALL.halfDeep);
-  /** Sandbag piles already standing inside the span of a wall laid this way at `p`. */
-  const wallOverlap = (p: { x: number; y: number }, flat: boolean) => {
-    let n = 0;
+  /** Sandbag walls standing now: the middle of each and which way it was laid. */
+  const standingWalls = () => {
+    const groups = new Map<string, { sx: number; sy: number; n: number; y0: number; y1: number }>();
     for (const o of simRef.current.obstacles) {
-      if (o.type !== 'sandbags') continue;
-      if (
-        Math.abs(o.x - p.x) <= (flat ? WALL.spanLong : WALL.spanThin) &&
-        Math.abs(o.y - p.y) <= (flat ? WALL.spanThin : WALL.spanDeep)
-      ) {
-        n++;
+      if (o.type !== 'sandbags' || o.hp <= 0) continue;
+      const key = o.groupId ?? o.id;
+      const g = groups.get(key) ?? { sx: 0, sy: 0, n: 0, y0: Infinity, y1: -Infinity };
+      g.sx += o.x;
+      g.sy += o.y;
+      g.n += 1;
+      g.y0 = Math.min(g.y0, o.y);
+      g.y1 = Math.max(g.y1, o.y);
+      groups.set(key, g);
+    }
+    return [...groups.values()].map((g) => ({ x: g.sx / g.n, y: g.sy / g.n, flat: g.y1 - g.y0 < 4 }));
+  };
+  /**
+   * The standing wall that a wall put at (x, y) would carry on from: one laid sideways at about
+   * the same height and beside it, or one laid in depth at about the same x and above or below it.
+   */
+  const wallToCarryOn = (x: number, y: number) => {
+    let best: { x: number; y: number; flat: boolean } | null = null;
+    let bestD = Infinity;
+    for (const w of standingWalls()) {
+      const d = w.flat
+        ? Math.abs(w.y - y) <= WALL.lineUp && Math.abs(w.x - x) <= WALL.nextLong
+          ? Math.abs(w.x - x)
+          : Infinity
+        : Math.abs(w.x - x) <= WALL.lineUp && Math.abs(w.y - y) <= WALL.nextDeep
+          ? Math.abs(w.y - y)
+          : Infinity;
+      if (d < bestD) {
+        bestD = d;
+        best = w;
       }
     }
-    return n;
+    return best;
   };
   /**
    * SIEGE: where a sandbag wall goes for a tap at (x, y) and which way it is laid — sideways
    * (`flat`) to shield the bus from the north or the south, in depth to shield its ends. `turn`
-   * is the player's choice; on 'auto' the side of the bus the tap is on decides:
-   *  - above or below the bus (within its length) → sideways; level with it → in depth;
-   *  - on the bus itself → like its nearest edge;
-   *  - off a corner both make sense, so it is laid the way that adds wall instead of doubling
-   *    one that already stands there; with nothing to go by, whichever the tap is further out in.
+   * is the player's choice; on 'auto':
+   *  - next to a standing wall, in line with it → the same way, lined up with it, so a row of
+   *    walls carries on round the corner of the bus instead of turning by itself;
+   *  - otherwise by the side of the bus: above or below it → sideways, level with it → in depth,
+   *    on the bus → like its nearest edge, off a corner → whichever way the tap is further out
+   *    (with `prevFlat`, what the outline under the finger showed is kept near the diagonal, so
+   *    it does not flicker while it is being placed).
    * The wall is then kept clear of the bus along its whole length, whatever its direction.
    */
-  const placeWall = (x: number, y: number, turn: WallTurn) => {
+  const placeWall = (x: number, y: number, turn: WallTurn, prevFlat?: boolean) => {
     if (!siege) return { ...clampPlacement(x, y), flat: false };
-    const cx = clampN(x, 40, WORLD_WIDTH - 40);
-    const cy = clampN(y, ROAD_Y_MIN + 14, ROAD_Y_MAX - 6);
+    let cx = clampN(x, 40, WORLD_WIDTH - 40);
+    let cy = clampN(y, ROAD_Y_MIN + 14, ROAD_Y_MAX - 6);
     let flat: boolean;
+    const line = turn === 'auto' ? wallToCarryOn(cx, cy) : null;
     if (turn !== 'auto') {
       flat = turn === 'flat';
+    } else if (line) {
+      flat = line.flat;
     } else {
       const ex = Math.abs(cx - BUS_CX) - (BUS_RECT.x1 - BUS_RECT.x0) / 2;
       const ey = Math.abs(cy - BUS_CY) - (BUS_RECT.y1 - BUS_RECT.y0) / 2;
-      flat = ey > ex;
-      if (ex > 0 && ey > 0) {
-        const doubledFlat = wallOverlap(wallSpot(cx, cy, true), true);
-        const doubledDeep = wallOverlap(wallSpot(cx, cy, false), false);
-        if (doubledFlat !== doubledDeep) flat = doubledFlat < doubledDeep;
-      }
+      flat =
+        ex > 0 && ey > 0 && prevFlat !== undefined && Math.abs(ey - ex) < WALL.keepTurn ? prevFlat : ey > ex;
+    }
+    // Lined up with the wall it carries on from (either way, when turned by hand too)
+    const along = line ?? wallToCarryOn(cx, cy);
+    if (along && along.flat === flat) {
+      if (flat) cy = along.y;
+      else cx = along.x;
     }
     return { ...wallSpot(cx, cy, flat), flat };
   };
@@ -901,6 +939,8 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     placingUnit: null as SurvivorType | null,
     /** SIEGE: which way the player wants the next sandbag wall ('auto' = by its side of the bus). */
     wallTurn: 'auto' as WallTurn,
+    /** SIEGE: which way the outline of the wall being placed was last shown (it is built that way). */
+    wallShownFlat: undefined as boolean | undefined,
     /** Pointer that is pressing the battlefield to choose where the armed structure goes. */
     placePointer: null as number | null,
     lightningArcs: [] as RenderLightningArc[],
@@ -1590,7 +1630,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       let wallFlat = false;
       if (cfg.placeable && customX !== undefined) {
         const spot = cfg.isBarrier
-          ? placeWall(customX, spawnY, sim.wallTurn)
+          ? placeWall(customX, spawnY, sim.wallTurn, sim.wallShownFlat)
           : { ...clampPlacement(customX, spawnY), flat: false };
         spawnX = spot.x;
         spawnY = spot.y;
@@ -2004,6 +2044,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       }
       soundFX.playUnitSpawn();
       sim.placingUnit = type;
+      sim.wallShownFlat = undefined;
       setPlacingUnit(type);
     },
     [cancelPlacement]
@@ -5815,8 +5856,9 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
           for (const off of twins) {
             const spot =
               sim.placingUnit === 'barricade'
-                ? placeWall(sim.mouseLogical.x, sim.mouseLogical.y, sim.wallTurn)
+                ? placeWall(sim.mouseLogical.x, sim.mouseLogical.y, sim.wallTurn, sim.wallShownFlat)
                 : { ...clampPlacement(sim.mouseLogical.x + off, sim.mouseLogical.y), flat: false };
+            if (sim.placingUnit === 'barricade') sim.wallShownFlat = spot.flat;
             renderPlacementGhost(
               ctx,
               sim.placingUnit,
