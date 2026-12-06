@@ -201,6 +201,20 @@ interface InternalUnit extends RenderUnit {
 }
 
 const TACTICAL_ORDER: TacticalItemType[] = ['blue_barrel', 'red_barrel', 'medkit'];
+/** With a keyboard (a mouse/trackpad, not a phone), each button shows the key that does the same. */
+const SHOW_KEYS =
+  typeof window !== 'undefined' && !!window.matchMedia && window.matchMedia('(hover: hover) and (pointer: fine)').matches;
+/** Small keycap tag in a corner of a button (the button must be positioned). */
+const KeyCap: React.FC<{ k: string; className?: string }> = ({ k, className = '-top-1.5 -right-1.5' }) =>
+  SHOW_KEYS ? (
+    <span
+      className={`pointer-events-none absolute z-30 min-w-[13px] h-[13px] px-[3px] rounded-[3px] bg-zinc-100 text-zinc-900 border border-zinc-900 shadow font-mono text-[8px] font-extrabold leading-[11px] text-center whitespace-nowrap ${className}`}
+    >
+      {k}
+    </span>
+  ) : null;
+/** Key letter printed inside a card (deck / tactical items). */
+const KEY_TAG = 'px-[2px] rounded-[2px] bg-zinc-200/90 text-zinc-900 font-mono text-[7px] font-extrabold leading-[9px]';
 
 /** Extra length of the highway beyond one screen (it is 2x the viewport). */
 const FIELD_EXTRA = NORMAL_FIELD.w - LOGICAL_WIDTH;
@@ -258,13 +272,32 @@ const TPS_CROSS = { x: 360, y: 168 };
 /** THIRD PERSON: how far in front of the hero an armed structure stands (a wall a bit further). */
 const TPS_PLACE = { ahead: 80, wall: 100 };
 /** THIRD PERSON: haze over the ground from / to this depth. */
-const TPS_FOG = { near: 900, far: 2400 };
+const TPS_FOG = { near: 1400, far: 3600 };
 /**
  * THIRD PERSON: the hero only shoots as far as one can see — guns otherwise reach across the
  * whole map — and the automatic sight only picks infected that are on screen, this near.
  */
-const TPS_VIEW = { range: 820, depth: 1150 };
+const TPS_VIEW = { range: 820, depth: 1700 };
 /** THIRD PERSON: the hero's automatic sight prefers what is within this angle of the view. */
+/** THIRD PERSON views by how far a unit is turned from walking straight away (degrees): back | 3/4 back | side | front. */
+const TPS_VIEW_BANDS = [22.5, 67.5, 157.5];
+/** THIRD PERSON: how close (ground units) the hero must be to a Barracks for F to open its panel. */
+const TPS_BARRACKS_REACH = 110;
+/** Drawn by their own rigs (not the human figure): turned toward the camera they are foreshortened instead. */
+const TPS_NOT_HUMAN = new Set<string>([
+  'hound',
+  'drone',
+  'zombie_dog',
+  'flyer',
+  'raptor',
+  'zombie_raptor',
+  'trike',
+  'rex',
+  'zombie_rex',
+  'infested_bus',
+]);
+/** Structures that stand still and look the same from every side. */
+const TPS_STILL = new Set<string>(['turret', 'tesla', 'watchtower', 'barracks', 'barricade']);
 const TPS_AIM = { cone: 0.5, behind: 2.6, keepBonus: 0.8, ahead: 260 };
 /** SCREAMER: what her howl does to the infected within earshot (speed and bite cooldown). */
 const SCREAM = { speed: 1.4, bite: 0.75 };
@@ -461,6 +494,10 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
   const decalDirtyRef = useRef(true);
   /** Third person: WebGL renderer of the ground (created on the first frame). */
   const tpsGroundRef = useRef<TpsGround | null>(null);
+  /** THIRD PERSON: which way each unit is turned (from how it walks), and the view it is drawn in. */
+  const tpHeadRef = useRef(
+    new Map<string, { px: number; py: number; hx: number; hz: number; band: number; f: 1 | -1 }>()
+  );
   const bannerTimeoutRef = useRef<number | null>(null);
 
   // ---------------------------------------------------------------------------------
@@ -2245,6 +2282,17 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         activateUnit(hotkeyUnit);
       } else if (thirdPerson && (key === 'f' || key === 'enter') && simRef.current.placingUnit) {
         tpsConfirmPlacement(); // F / Enter: build the structure in front of the hero
+      } else if (thirdPerson && key === 'f') {
+        // F next to a Barracks: its panel (which troop it trains), with the pointer free to pick
+        if (barracksMenuRef.current) closeBarracksMenu();
+        else {
+          const b = tpsBarracksNear();
+          if (b) {
+            if (document.pointerLockElement) document.exitPointerLock();
+            simRef.current.tpPointer = null; // (the camera stays still while choosing)
+            openBarracksMenu(b.id);
+          }
+        }
       } else if (key === 'v' && siege && simRef.current.placingUnit === 'barricade') {
         turnWall(); // V: turn the sandbag wall being placed
       } else if (key === 'z' || key === 'c' || key === 'g') {
@@ -2282,6 +2330,8 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         }
         if (simRef.current.placingUnit) {
           cancelPlacement();
+        } else if (barracksMenuRef.current) {
+          closeBarracksMenu();
         } else if (simRef.current.draggingItem) {
           setDraggingItem(null);
           simRef.current.draggingItem = null;
@@ -2668,7 +2718,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       if (e.pointerType !== 'touch') {
         // THIRD PERSON, mouse: moving the pointer over the battlefield turns / tilts the camera
         // that way (not while it is choosing where an item drops)
-        if (!sim.draggingItem && document.pointerLockElement !== canvasRef.current) {
+        if (!sim.draggingItem && !barracksMenuRef.current && document.pointerLockElement !== canvasRef.current) {
           sim.tpYaw += e.movementX * TPS.mouseYawPerPx;
           sim.tpElev = clampN(sim.tpElev + e.movementY * TPS.mouseElevPerPx, TPS.elevMin, TPS.elevMax);
         }
@@ -2803,6 +2853,23 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     sim.camManualTimer = 3.5;
   };
 
+  /** THIRD PERSON: the Barracks the hero stands next to (close enough for F), if any. */
+  const tpsBarracksNear = () => {
+    const sim = simRef.current;
+    const h = sim.units.find((u) => u.isHero && u.hp > 0 && u.state !== 'dying');
+    if (!h) return null;
+    let best: InternalUnit | null = null;
+    let bestD = TPS_BARRACKS_REACH;
+    for (const b of sim.units) {
+      if (b.subType !== 'barracks' || b.hp <= 0 || b.state === 'dying' || b.state === 'corpse') continue;
+      const d = Math.hypot(b.x - h.x, (b.y - h.y) * DEPTH_W);
+      if (d < bestD) {
+        bestD = d;
+        best = b;
+      }
+    }
+    return best;
+  };
   /** A living Barracks by id (null once it was sold or destroyed). */
   const findBarracks = (id: string | null) => {
     if (!id) return null;
@@ -3339,6 +3406,188 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       return u.facing === 1 && sim.barricadeHp > 0 && sim.barricadeX - u.x <= range + 10;
     };
 
+    /**
+     * THIRD PERSON attack: everything goes straight from the hero toward what its sight is on (or
+     * ahead, the way the camera looks), measured on the ground in 3D — not along the side-view lines
+     * of the road game. Bullets hit the first infected on that line, blasts and pellets push the
+     * infected back along the shot.
+     */
+    const heroAttackTps = (u: InternalUnit, w: (typeof HERO_WEAPONS)[keyof typeof HERO_WEAPONS], base: number) => {
+      const sim = simRef.current;
+      const alive = (z: InternalUnit) =>
+        z.team === 'zombie' && z.hp > 0 && z.state !== 'corpse' && z.state !== 'dying' && z.state !== 'emerging';
+      const t = sim.tpTargetId ? sim.units.find((z) => z.id === sim.tpTargetId && alive(z)) ?? null : null;
+      const bodyZ = (z: InternalUnit) => (z.isFlying ? FLYER_HOVER_Z * 0.7 : 0) + (z.vehicle ? 38 : 15);
+      let gx = Math.cos(sim.tpYaw);
+      let gz = Math.sin(sim.tpYaw);
+      let tDist = 0;
+      if (t) {
+        const bp = bodyPt(t, u.x, u.y);
+        gx = bp.x - u.x;
+        gz = (bp.y - u.y) * DEPTH_W;
+        tDist = Math.hypot(gx, gz);
+      }
+      const gl = Math.hypot(gx, gz) || 1;
+      const dx = gx / gl;
+      const dz = gz / gl;
+      const side: 1 | -1 = dx >= 0 ? 1 : -1;
+      u.facing = side;
+      sim.heroAimTimer = 0.5;
+      const range = Math.min(w.range, TPS_VIEW.range);
+      /** A point `d` along the shot, on the ground (world coordinates). */
+      const at = (d: number) => ({ x: u.x + dx * d, y: u.y + (dz * d) / DEPTH_W });
+      const muzzle = at(12);
+      const hit = (z: InternalUnit, dmg: number, knock: number, sub?: string) => {
+        heroHit(z, dmg, knock, dx, sub);
+        z.vy += (dz * knock) / DEPTH_W;
+      };
+      /** Tracer (and spent shell) from the gun to a point in 3D. */
+      const shoot = (ex: number, ey: number, ez: number, kind: 'shotgun' | 'sniper' | 'rifle' | 'rapid') => {
+        const n0 = sim.tracers.length;
+        spawnWeaponTracerAndShell(u.x, u.y, HERO_MUZZLE_Z, ex, ey, side, kind);
+        for (let i = n0; i < sim.tracers.length; i++) {
+          const spread = kind === 'shotgun';
+          sim.tracers[i].tp = {
+            x1: muzzle.x,
+            y1: muzzle.y,
+            z1: HERO_MUZZLE_Z,
+            x2: ex + (spread ? (Math.random() - 0.5) * 30 : 0),
+            y2: ey + (spread ? (Math.random() - 0.5) * 20 : 0),
+            z2: ez + (spread ? (Math.random() - 0.5) * 16 : 0),
+          };
+        }
+      };
+      /** The first infected standing on the line of fire, up to `maxD`. */
+      const firstOnLine = (maxD: number, halfW: number, flyers: boolean) => {
+        let best: InternalUnit | null = null;
+        let bestAlong = Infinity;
+        for (const z of sim.units) {
+          if (!alive(z) || (!flyers && z.isFlying)) continue;
+          const bp = bodyPt(z, u.x, u.y);
+          const vx = bp.x - u.x;
+          const vz = (bp.y - u.y) * DEPTH_W;
+          const along = vx * dx + vz * dz;
+          const perp = Math.abs(vx * dz - vz * dx);
+          if (along > -6 && along <= maxD && perp <= halfW && along < bestAlong) {
+            best = z;
+            bestAlong = along;
+          }
+        }
+        return best;
+      };
+
+      if (w.category === 'melee') {
+        // A swing in front of the hero, toward its sight
+        let hits = 0;
+        for (const z of sim.units) {
+          if (!alive(z) || z.isFlying) continue;
+          const bp = bodyPt(z, u.x, u.y);
+          const vx = bp.x - u.x;
+          const vz = (bp.y - u.y) * DEPTH_W;
+          const along = vx * dx + vz * dz;
+          if (along >= -6 && along <= w.range + 6 && Math.abs(vx * dz - vz * dx) <= 34) {
+            hit(z, Math.round(base), w.knockback, w.id === 'chainsaw' ? 'RRRR!' : 'SLASH!');
+            hits++;
+          }
+        }
+        if (hits > 0 && w.id !== 'chainsaw') sim.hitStopTimer = 0.03;
+        return;
+      }
+
+      if (w.projectile === 'arrow' || w.projectile === 'rocket') {
+        const speed = w.projectileSpeed ?? 400;
+        sim.heroShots.push({
+          kind: w.projectile,
+          x: muzzle.x,
+          y: muzzle.y,
+          z: HERO_MUZZLE_Z,
+          vx: dx * speed,
+          vy: (dz * speed) / DEPTH_W,
+          dmg: Math.round(base),
+          range,
+          traveled: 0,
+          pierce: w.pierce ?? 1,
+          hitIds: [],
+          blast: w.blastRadius ?? 0,
+          sx: 0,
+          sy: 0,
+          tx: 0,
+          ty: 0,
+          t: 0,
+          dur: 0,
+        });
+        if (w.projectile === 'rocket') sim.screenShake = Math.max(sim.screenShake, 3);
+        return;
+      }
+
+      if (w.projectile === 'grenade') {
+        const land = t ? { x: t.x, y: t.y } : at(Math.min(range, 170));
+        const tx = land.x;
+        const ty = Math.max(ROAD_Y_MIN, Math.min(ROAD_Y_MAX, land.y));
+        sim.heroShots.push({
+          kind: 'grenade',
+          skin: w.id === 'molotov' ? 'molotov' : w.id === 'dynamite' ? 'dynamite' : undefined,
+          fire: w.leavesFire,
+          x: u.x,
+          y: u.y,
+          z: HERO_MUZZLE_Z,
+          vx: side,
+          vy: 0,
+          dmg: Math.round(base),
+          range: w.range,
+          traveled: 0,
+          pierce: 0,
+          hitIds: [],
+          blast: w.blastRadius ?? 50,
+          sx: u.x,
+          sy: u.y,
+          tx,
+          ty,
+          t: 0,
+          dur: 0.45 + Math.min(0.4, Math.hypot(tx - u.x, (ty - u.y) * DEPTH_W) / 420),
+        });
+        return;
+      }
+
+      if (w.pellets && w.pellets > 1) {
+        // Shotgun cone along the shot: closer = more pellets land
+        const end = at(range * 0.7);
+        shoot(end.x, end.y, HERO_MUZZLE_Z - 4, 'shotgun');
+        collectPickupsOnSegment(u.x, u.y, end.x, end.y, 30);
+        const cosCone = Math.cos(0.3);
+        for (const z of sim.units) {
+          if (!alive(z)) continue;
+          const bp = bodyPt(z, u.x, u.y);
+          const vx = bp.x - u.x;
+          const vz = (bp.y - u.y) * DEPTH_W;
+          const dist = Math.hypot(vx, vz);
+          if (dist > range + 10) continue;
+          if (dist < 22 || (vx * dx + vz * dz) / Math.max(1, dist) >= cosCone) {
+            const landed = dist < range * 0.5 ? w.pellets : Math.ceil(w.pellets * 0.55);
+            hit(z, Math.round(base * landed * (1 - z.bulletResist * 0.6)), w.knockback);
+          }
+        }
+        sim.screenShake = Math.max(sim.screenShake, 2.4);
+        return;
+      }
+
+      // Hitscan firearms (pistols, rifles, SMG): the first infected on the line takes it
+      const kind = w.id === 'sniper' ? 'sniper' : w.id === 'pistol' || w.id === 'dual_pistol' ? 'rifle' : 'rapid';
+      const victim = firstOnLine(t ? tDist + 6 : range, 13, true) ?? t;
+      if (victim) {
+        const bp = bodyPt(victim, u.x, u.y);
+        shoot(bp.x, bp.y, bodyZ(victim) + (Math.random() - 0.5) * 3, kind);
+        collectPickupsOnSegment(u.x, u.y, bp.x, bp.y);
+        const dmg = Math.max(1, Math.round(base * (w.ignoresArmor ? 1 : 1 - victim.bulletResist * 0.7)));
+        hit(victim, dmg, w.knockback, w.ignoresArmor ? 'HEADSHOT!' : undefined);
+      } else {
+        const end = at(range);
+        shoot(end.x, end.y, HERO_MUZZLE_Z - 3, kind);
+        collectPickupsOnSegment(u.x, u.y, end.x, end.y);
+      }
+      sim.screenShake = Math.max(sim.screenShake, w.id === 'sniper' ? 3 : w.id === 'ak47' ? 1.4 : 0.6);
+    };
+
     /** One attack with the hero's current weapon (aimed in any direction). */
     const heroAttack = (u: InternalUnit) => {
       const sim = simRef.current;
@@ -3379,6 +3628,10 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
 
       if (w.magSize > 0) {
         sim.heroAmmo[w.id] = Math.max(0, sim.heroAmmo[w.id] - 1);
+      }
+      if (thirdPerson) {
+        heroAttackTps(u, w, base);
+        return;
       }
 
       if (w.category === 'melee') {
@@ -3814,45 +4067,130 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
           flip * (Math.abs(cam.fz) + Math.abs(cam.fx) * 0.74)
         )
       ));
-      // The hero's gun: left/right follows where its target is on screen; the tilt is the real one
-      // (target height against the gun's, over the distance), so a target straight ahead is shot
-      // level instead of the side-view sprite pointing at the sky. No target: level, facing the way it last did.
-      const heroPose = (h: InternalUnit) => {
-        const muzzle = tpsProject(cam, h.x, h.y, HERO_MUZZLE_Z);
-        if (!muzzle) return null;
-        const t = sim.tpTargetId ? sim.units.find((z) => z.id === sim.tpTargetId && z.hp > 0) : null;
-        let pitch = 0;
-        if (t) {
-          const tz = (t.isFlying ? FLYER_HOVER_Z * 0.7 : 0) + (t.vehicle ? 38 : 15);
-          const dist = Math.hypot(t.x - h.x, (t.y - h.y) * DEPTH_W);
-          pitch = clampN(Math.atan2(HERO_MUZZLE_Z - tz, Math.max(20, dist)), -1.2, 1.2);
-          const to = tpsProject(cam, t.x, t.y, tz);
-          if (to && Math.abs(to.sx - muzzle.sx) > 10) sim.tpHeroFacing = to.sx > muzzle.sx ? 1 : -1;
+      // ANGLES: every unit turns the way it walks (the hero: toward its sight, or the way the camera
+      // looks; a fighter: toward its prey) and is drawn from the side of it the camera sees — the
+      // back, three-quarters from behind, the side, or the front. Creatures, machines and the
+      // Infested Bus turned toward / away from the camera are drawn foreshortened.
+      const heads = tpHeadRef.current;
+      const sightOn = sim.tpTargetId ? sim.units.find((z) => z.id === sim.tpTargetId && z.hp > 0) ?? null : null;
+      const unitView = (u: InternalUnit) => {
+        let h = heads.get(u.id);
+        if (!h) {
+          h = { px: u.x, py: u.y, hx: u.facing, hz: 0, band: 2, f: u.facing };
+          heads.set(u.id, h);
         }
-        return { facing: sim.tpHeroFacing, pitch };
+        let wx = 0;
+        let wz = 0;
+        if (u.isHero) {
+          if (sightOn) {
+            const bp = bodyPt(sightOn, u.x, u.y);
+            wx = bp.x - u.x;
+            wz = (bp.y - u.y) * DEPTH_W;
+          } else {
+            wx = cam.fx;
+            wz = cam.fz;
+          }
+        } else if ((u.state === 'attack' || u.state === 'windup' || u.spitting) && u.preyId) {
+          const prey = sim.units.find((z) => z.id === u.preyId);
+          if (prey) {
+            wx = prey.x - u.x;
+            wz = (prey.y - u.y) * DEPTH_W;
+          }
+        }
+        if (wx || wz) {
+          h.px = u.x;
+          h.py = u.y;
+        } else if (Math.hypot(u.vx, u.vy) > 25) {
+          h.px = u.x; // pushed back by a blast: it is not walking that way
+          h.py = u.y;
+        } else {
+          const mx = u.x - h.px;
+          const mz = (u.y - h.py) * DEPTH_W;
+          if (mx * mx + mz * mz > 9) {
+            wx = mx;
+            wz = mz;
+            h.px = u.x;
+            h.py = u.y;
+          }
+        }
+        const wl = Math.hypot(wx, wz);
+        if (wl > 0.001) {
+          h.hx += (wx / wl - h.hx) * 0.3;
+          h.hz += (wz / wl - h.hz) * 0.3;
+          const hl = Math.hypot(h.hx, h.hz) || 1;
+          h.hx /= hl;
+          h.hz /= hl;
+        }
+        const along = h.hx * cam.fx + h.hz * cam.fz; // + = walking away from the camera
+        const side = h.hx * -cam.fz + h.hz * cam.fx; // + = toward the right of the screen
+        const deg = (Math.abs(Math.atan2(side, along)) * 180) / Math.PI;
+        // (a little stickiness so a unit does not flicker between two views)
+        const lo = h.band === 0 ? -1 : TPS_VIEW_BANDS[h.band - 1] - 6;
+        const hi = h.band === 3 ? 999 : TPS_VIEW_BANDS[h.band] + 6;
+        if (deg < lo || deg > hi) {
+          h.band = deg < TPS_VIEW_BANDS[0] ? 0 : deg < TPS_VIEW_BANDS[1] ? 1 : deg < TPS_VIEW_BANDS[2] ? 2 : 3;
+        }
+        if (Math.abs(side) > 0.12) h.f = side > 0 ? 1 : -1;
+        return { band: h.band, facing: h.f, squash: Math.max(0.42, Math.abs(side)) };
+      };
+      // The hero's gun tilts by the real angle to its target (its height against the gun's)
+      const heroPitch = (h: InternalUnit) => {
+        if (!sightOn) return 0;
+        const tz = (sightOn.isFlying ? FLYER_HOVER_Z * 0.7 : 0) + (sightOn.vehicle ? 38 : 15);
+        const dist = Math.hypot(sightOn.x - h.x, (sightOn.y - h.y) * DEPTH_W);
+        return clampN(Math.atan2(HERO_MUZZLE_Z - tz, Math.max(20, dist)), -1.2, 1.2);
       };
       for (const u of sim.units) {
         const drawU = () =>
           billboard(u.x, u.y, () => {
             const f0 = u.facing;
             const a0 = u.heroAim;
-            const pose = u.isHero ? heroPose(u) : null;
-            if (pose) {
-              u.facing = pose.facing;
-              u.heroAim = pose.pitch;
-            } else {
+            if (TPS_STILL.has(u.subType)) {
               u.facing = (f0 * flip) as 1 | -1;
+            } else {
+              const v = unitView(u);
+              u.facing = v.facing;
+              if (TPS_NOT_HUMAN.has(u.subType)) u.viewSquash = v.squash;
+              else u.view = v.band === 0 ? 'back' : v.band === 1 ? 'back34' : v.band === 3 ? 'front' : undefined;
             }
+            if (u.isHero) u.heroAim = heroPitch(u);
             renderUnitSprite(ctx, u, sim.time);
             u.facing = f0;
             u.heroAim = a0;
+            u.view = undefined;
+            u.viewSquash = undefined;
           });
         add(u.x, u.y, u.vehicle ? seeThrough(u.x, u.y, drawU) : drawU);
+      }
+      if (heads.size > sim.units.length + 60) {
+        const live = new Set(sim.units.map((u) => u.id));
+        heads.forEach((_, id) => {
+          if (!live.has(id)) heads.delete(id);
+        });
       }
       for (const o of sim.obstacles) add(o.x, o.y, () => billboard(o.x, o.y, () => renderTacticalObstacle(ctx, o, sim.time)));
       for (const pk of sim.pickups) add(pk.x, pk.y, () => billboard(pk.x, pk.y, () => renderDropPickup(ctx, pk, sim.time)));
       for (const c of sim.crows) add(c.x, c.y, () => billboard(c.x, c.y, () => renderCrow(ctx, c, sim.time)));
-      for (const hs of sim.heroShots) add(hs.x, hs.y, () => billboard(hs.x, hs.y, () => renderHeroShots(ctx, [hs], sim.time)));
+      for (const hs of sim.heroShots) {
+        add(hs.x, hs.y, () =>
+          billboard(hs.x, hs.y, () => {
+            // (arrows and rockets point the way they fly on screen)
+            const vx0 = hs.vx;
+            const vy0 = hs.vy;
+            if (hs.kind !== 'grenade') {
+              const a = tpsProject(cam, hs.x, hs.y, hs.z);
+              const b = tpsProject(cam, hs.x + hs.vx * 0.05, hs.y + hs.vy * 0.05, hs.z);
+              if (a && b) {
+                hs.vx = b.sx - a.sx || (vx0 >= 0 ? 0.01 : -0.01);
+                hs.vy = b.sy - a.sy;
+              }
+            }
+            renderHeroShots(ctx, [hs], sim.time);
+            hs.vx = vx0;
+            hs.vy = vy0;
+          })
+        );
+      }
       for (const ab of sim.acidBlobs) add(ab.x, ab.y, () => billboard(ab.x, ab.y, () => renderAcidBlobs(ctx, [ab])));
       for (const sh of sim.shells) add(sh.x, sh.y, () => billboard(sh.x, sh.y, () => renderTracersAndShells(ctx, [], [sh])));
       for (const g of ghosts) add(g.x, g.y, g.draw);
@@ -3862,8 +4200,8 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       // Bullet tracers and Tesla arcs (from about chest height)
       const TH = 15;
       for (const t of sim.tracers) {
-        const a = tpsProject(cam, t.x1, t.y1 + TH, TH);
-        const b = tpsProject(cam, t.x2, t.y2 + TH, TH);
+        const a = t.tp ? tpsProject(cam, t.tp.x1, t.tp.y1, t.tp.z1) : tpsProject(cam, t.x1, t.y1 + TH, TH);
+        const b = t.tp ? tpsProject(cam, t.tp.x2, t.tp.y2, t.tp.z2) : tpsProject(cam, t.x2, t.y2 + TH, TH);
         if (!a || !b) continue;
         const w = Math.max(0.8, t.width * Math.min(2.2, (a.s + b.s) / 2));
         ctx.save();
@@ -4005,6 +4343,30 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         ctx.restore();
       }
 
+      // Next to a Barracks: how to open its panel
+      if (!sim.placingUnit && !barracksMenuRef.current) {
+        const nb = tpsBarracksNear();
+        const at = nb ? tpsProject(cam, nb.x, nb.y, 66) : null;
+        if (at) {
+          const label = SHOW_KEYS ? '[F] Elegir tropa' : 'Toca: elegir tropa';
+          ctx.save();
+          ctx.font = '800 9px "Chakra Petch", sans-serif';
+          const tw = ctx.measureText(label).width + 12;
+          ctx.fillStyle = 'rgba(9, 9, 11, 0.85)';
+          ctx.strokeStyle = '#a3e635';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.roundRect(at.sx - tw / 2, at.sy - 18, tw, 15, 4);
+          ctx.fill();
+          ctx.stroke();
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillStyle = '#d9f99d';
+          ctx.fillText(label, at.sx, at.sy - 10.2);
+          ctx.restore();
+        }
+      }
+
       // Crosshair while the mouse steers the camera
       if (document.pointerLockElement === canvasRef.current) {
         ctx.save();
@@ -4053,7 +4415,15 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
 
         // The sell tag hides by itself after a few seconds
         if (barracksMenuRef.current) {
-          if (sim.phase !== 'combat' || !findBarracks(barracksMenuRef.current)) closeBarracksMenu();
+          const bm = findBarracks(barracksMenuRef.current);
+          const heroAt = thirdPerson ? sim.units.find((h) => h.isHero && h.hp > 0) : null;
+          if (
+            sim.phase !== 'combat' ||
+            !bm ||
+            (heroAt && Math.hypot(bm.x - heroAt.x, (bm.y - heroAt.y) * DEPTH_W) > TPS_BARRACKS_REACH * 1.8)
+          ) {
+            closeBarracksMenu();
+          }
           else openBarracksMenu(barracksMenuRef.current); // keeps its squad count / status live
         }
         if (sim.sellTarget) {
@@ -4082,7 +4452,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
             sim.tpElev = clampN(sim.tpElev - tilt * TPS.keyElev * rawDt, TPS.elevMin, TPS.elevMax);
             // The mouse resting near the left / right edge keeps the camera turning that way
             const mp = sim.tpPointer;
-            if (mp && !sim.draggingItem) {
+            if (mp && !sim.draggingItem && !barracksMenuRef.current) {
               const fx = mp.sx / LOGICAL_WIDTH;
               const edge =
                 fx < TPS.edge ? -(1 - fx / TPS.edge) : fx > 1 - TPS.edge ? (fx - (1 - TPS.edge)) / TPS.edge : 0;
@@ -4708,7 +5078,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
             const stepY = p.vy * dt;
             p.x += stepX;
             p.y += stepY;
-            p.traveled += Math.hypot(stepX, stepY);
+            p.traveled += Math.hypot(stepX, stepY * (thirdPerson ? DEPTH_W : 1));
             collectPickupsOnSegment(p.x - stepX, p.y - stepY, p.x, p.y);
             // Flies until it hits a zombie or leaves the battlefield
             if (p.y < ROAD_Y_MIN - 30 || p.y > ROAD_Y_MAX + 30 || p.x < -20 || p.x > WORLD_WIDTH + 20) {
@@ -4726,7 +5096,10 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                 if (z.team !== 'zombie' || z.hp <= 0 || z.state === 'corpse' || z.state === 'dying') continue;
                 if (p.hitIds.includes(z.id)) continue;
                 const zp = bodyPt(z, p.x, p.y);
-                if (Math.abs(zp.x - p.x) <= 10 && Math.abs(zp.y - p.y) <= 16) {
+                const struck = thirdPerson
+                  ? Math.hypot(zp.x - p.x, (zp.y - p.y) * DEPTH_W) <= 15
+                  : Math.abs(zp.x - p.x) <= 10 && Math.abs(zp.y - p.y) <= 16;
+                if (struck) {
                   if (p.kind === 'rocket') {
                     triggerExplosion(p.x, p.y, p.blast, 0, false, p.dmg);
                     done = true;
@@ -7126,7 +7499,13 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         onWheel={handleCanvasWheel}
         style={{ touchAction: 'none' }}
         className={`absolute inset-0 w-full h-full object-cover hd-canvas ${
-          thirdPerson ? 'cursor-none' : draggingItem || placingUnit ? 'cursor-crosshair' : 'cursor-pointer'
+          thirdPerson
+            ? barracksMenu
+              ? 'cursor-default'
+              : 'cursor-none'
+            : draggingItem || placingUnit
+            ? 'cursor-crosshair'
+            : 'cursor-pointer'
         }`}
       />
 
@@ -7140,10 +7519,11 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
               if (paused) resumeBattle();
               else pauseBattle();
             }}
-            className="w-9 h-9 flex items-center justify-center rounded-md bg-black/70 hover:bg-zinc-800 active:scale-95 border-2 border-zinc-300/80 text-white hover:text-amber-300 font-pixel text-base leading-none shadow-lg cursor-pointer"
+            className="relative w-9 h-9 flex items-center justify-center rounded-md bg-black/70 hover:bg-zinc-800 active:scale-95 border-2 border-zinc-300/80 text-white hover:text-amber-300 font-pixel text-base leading-none shadow-lg cursor-pointer"
             title="Pausar / Reanudar Combate [Esc]"
           >
             {paused ? '▶' : '||'}
+            <KeyCap k="Esc" className="-bottom-1.5 -right-2" />
           </button>
 
           <MuteButton variant="hud" />
@@ -7205,9 +7585,10 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                 setShowDpad((s) => !s);
                 cycleSelectedSurvivor();
               }}
-              className="flex flex-col items-center w-6 cursor-pointer group"
+              className="relative flex flex-col items-center w-6 cursor-pointer group"
               title="Cambiar unidad controlada [TAB] / Mostrar D-Pad Táctil"
             >
+              <KeyCap k="Tab" className="-top-1.5 -left-2" />
               <div className="w-4 h-4 rounded-full bg-slate-900 border border-sky-400 flex items-center justify-center text-[9px] shadow">
                 💧
               </div>
@@ -7258,6 +7639,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         <span className="absolute bottom-0 right-1 w-4 h-4 rounded-full bg-zinc-900 border border-zinc-400 text-[9px] font-bold text-white flex items-center justify-center">
           {furyBuffCount > 0 ? furyBuffCount : '25'}
         </span>
+        <KeyCap k="Espacio" className="-bottom-2 left-1/2 -translate-x-1/2" />
       </button>
 
       {/* ===================================================================== */}
@@ -7267,7 +7649,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         <button
           onClick={callHorde}
           disabled={callHordeCd > 0}
-          className={`px-2 py-0.5 rounded-xs border text-[10px] font-extrabold shadow whitespace-nowrap ${
+          className={`relative px-2 py-0.5 rounded-xs border text-[10px] font-extrabold shadow whitespace-nowrap ${
             callHordeCd > 0
               ? 'bg-zinc-800/80 border-zinc-600 text-zinc-400 cursor-default'
               : 'bg-red-900/90 hover:bg-red-800 border-red-400 text-amber-100 cursor-pointer'
@@ -7275,6 +7657,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
           title="Llamar horda: atrae un grupo extra de infectados [H]"
         >
           {callHordeCd > 0 ? `📣 ${callHordeCd}s` : '📣 Horda'}
+          <KeyCap k="H" />
         </button>
         <button
           onClick={fortress ? requestFortressExit : onRetreat}
@@ -7560,10 +7943,10 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                       setWeaponMenu((m) => (m === cat ? null : cat));
                     }
                   }}
-                  title={`${catLabel}: ${HERO_WEAPONS[shown].name}${
-                    isActiveCat && list.length > 1 ? ' — toca de nuevo para cambiar de arma' : ''
-                  }`}
-                  className={`w-[46px] h-[40px] rounded-md border-2 flex flex-col items-center justify-center gap-0.5 shadow-lg cursor-pointer transition ${
+                  title={`${catLabel}: ${HERO_WEAPONS[shown].name} [${
+                    cat === 'melee' ? 'Z' : cat === 'ranged' ? 'C' : 'G'
+                  }]${isActiveCat && list.length > 1 ? ' — toca (o pulsa la tecla) de nuevo para cambiar de arma' : ''}`}
+                  className={`relative w-[46px] h-[40px] rounded-md border-2 flex flex-col items-center justify-center gap-0.5 shadow-lg cursor-pointer transition ${
                     isActiveCat
                       ? 'bg-amber-950/95 border-yellow-300 ring-2 ring-yellow-400/50'
                       : 'bg-zinc-950/85 border-zinc-600 hover:border-zinc-400'
@@ -7574,6 +7957,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                     {catLabel}
                     {list.length > 1 ? ' ▸' : ''}
                   </span>
+                  <KeyCap k={cat === 'melee' ? 'Z' : cat === 'ranged' ? 'C' : 'G'} />
                 </button>
                 {weaponMenu === cat && (
                   <div className="absolute left-full top-0 ml-1 flex flex-wrap gap-1 p-1 w-max max-w-[298px] rounded-md bg-zinc-950/95 border border-yellow-500/70 shadow-xl">
@@ -7609,7 +7993,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
             type="button"
             onClick={() => requestHeroReload()}
             title="Toca para recargar [R]"
-            className="w-[46px] rounded bg-black/80 border border-zinc-700 hover:border-sky-400 px-0.5 py-0.5 text-center leading-none cursor-pointer"
+            className="relative w-[46px] rounded bg-black/80 border border-zinc-700 hover:border-sky-400 px-0.5 py-0.5 text-center leading-none cursor-pointer"
           >
             <div className="text-[6.5px] font-bold text-zinc-300 truncate">{HERO_WEAPONS[heroWeapon].name}</div>
             {heroAmmoHud.mag > 0 ? (
@@ -7626,6 +8010,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
             ) : (
               <div className="font-tactical text-[11px] font-extrabold text-white mt-0.5">∞</div>
             )}
+            {heroAmmoHud.mag > 0 && <KeyCap k="R" />}
           </button>
         </div>
       )}
@@ -7650,6 +8035,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
           <span className="text-[7px] font-extrabold">
             {heroAmmoHud.reloading ? 'CARGANDO' : `${heroAmmoHud.ammo}/${heroAmmoHud.mag}`}
           </span>
+          <KeyCap k="R" className="-top-1 -right-1" />
         </button>
       )}
 
@@ -7666,7 +8052,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
           <div className="px-3 py-1.5 rounded-lg bg-black/75 border border-sky-400/70 text-[10px] font-bold text-sky-100 text-center leading-tight">
             🎥 <strong>Tercera persona</strong> · la mira sigue sola al enemigo más cercano a la vista
             <br />
-            ⌨️ WASD moverse (W + A/D en diagonal) · 🖱️ mueve el ratón para mirar (en los bordes sigue girando) · clic o J/K: disparar
+            ⌨️ WASD moverse (W + A/D en diagonal) · 🖱️ mueve el ratón para mirar (en los bordes sigue girando) · clic o J/K: disparar · F: colocar / elegir tropa del barracón
             <br />
             🧱 Estructuras: salen delante del héroe · F / Enter (o su carta otra vez) para colocarlas
             <br />
@@ -7721,6 +8107,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
               title="Girar la barricada: automática, horizontal o vertical [V]"
             >
               {WALL_TURN_LABEL[wallTurn]}
+              {SHOW_KEYS ? ' [V]' : ''}
             </button>
           )}
           <button
@@ -7729,7 +8116,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
             className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-red-700 text-zinc-200 text-[9px] font-extrabold cursor-pointer"
             title="Cancelar [Esc]"
           >
-            ✕
+            ✕{SHOW_KEYS ? ' Esc' : ''}
           </button>
         </div>
       )}
@@ -7841,7 +8228,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
 
                     <div className="w-full flex justify-between items-center z-20 px-0.5">
                       <span className="text-[6.5px] font-bold text-zinc-400 leading-none">
-                        {slotKey}
+                        {slotKey && <span className={KEY_TAG}>{slotKey}</span>}
                         {cfg.placeable && <span className={isPlacing ? 'animate-pulse' : ''}>📍</span>}
                       </span>
                       <span
@@ -7970,9 +8357,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                 )}
 
                 <div className="w-full flex justify-between items-center z-20 px-0.5">
-                  <span className="text-[6.5px] font-extrabold text-zinc-400 leading-none">
-                    {keyHint}
-                  </span>
+                  <span className={KEY_TAG}>{keyHint}</span>
                   <span
                     className={`text-[6.5px] font-extrabold leading-none ${
                       isSelected ? 'text-yellow-300 animate-pulse' : 'text-lime-300'

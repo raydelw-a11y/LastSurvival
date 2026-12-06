@@ -10,17 +10,17 @@ import { BiomeType } from '../types/game';
  */
 export const TPS = {
   /** Distance from the hero to the camera, and how high the camera orbits (radians, default/min/max). */
-  dist: 250,
+  dist: 295,
   elev: 0.3,
-  /** Below orbitMin the camera stays low behind the hero and tilts up instead (down to looking at the sky). */
-  elevMin: -0.95,
+  /** Below orbitMin the camera stays where it is (it does not sink) and only tilts up, toward the sky. */
+  elevMin: -1.2,
   elevMax: 1.45,
-  orbitMin: 0.06,
+  orbitMin: 0.3,
   /** The camera looks at a point this far ahead of the hero, at this height. */
   lookAhead: 150,
   lookH: 32,
   /** Over-the-shoulder: the camera sits this far to the hero's right (the hero shows left of centre). */
-  shoulder: 38,
+  shoulder: 44,
   /** Focal length in logical px (≈100° field of view across the 720 px screen). */
   focal: 300,
   /** Nothing closer than this to the camera is drawn. */
@@ -238,8 +238,17 @@ void main() {
     vec4 dc = texture2D(uDecal, uv);
     col = mix(col, dc.rgb, dc.a * inside);
   }
-  col *= mix(0.55, 1.0, inside);
-  float f = smoothstep(uFogRange.x, uFogRange.y, vDepth);
+  // Outside the battlefield: plain land in the field's average colour (its smallest mip level),
+  // a little darker, blended in just past the edge (the edge row stretched out looked like a dark band)
+  vec3 land = texture2D(uTex, vec2(0.5, 0.5), 14.0).rgb * 0.78;
+  float past = max(max(-vUV.x, vUV.x - 1.0), max(-vUV.y, vUV.y - 1.0));
+  col = mix(col, land, smoothstep(0.0, 0.03, past));
+  // (the land outside the battlefield melts into the haze sooner, so its stretched edge
+  // never shows as a dark band under the hills)
+  float f = max(
+    smoothstep(uFogRange.x, uFogRange.y, vDepth),
+    (1.0 - inside) * smoothstep(uFogRange.x * 0.35, uFogRange.y * 0.6, vDepth)
+  );
   gl_FragColor = vec4(mix(col, uFog, f), 1.0);
 }`;
 

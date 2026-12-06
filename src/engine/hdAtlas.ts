@@ -1198,3 +1198,127 @@ export function getHeroAtlas(outfit: HeroOutfitType = 'commander'): UnitPartAtla
   atlasCache.set(key, entry);
   return entry;
 }
+
+// =============================================================================
+// BACK VIEW PARTS — the head and torso seen from behind, made from the side-view
+// parts (THIRD PERSON shows units walking away from the camera)
+// =============================================================================
+export interface BackParts {
+  head: HTMLCanvasElement;
+  headFlash: HTMLCanvasElement;
+  torso: HTMLCanvasElement;
+  torsoFlash: HTMLCanvasElement;
+}
+const backCache = new WeakMap<UnitPartAtlas, BackParts>();
+
+/** Darker shade of a #rrggbb colour (0..1). */
+function shade(hex: string, k: number): string {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex);
+  if (!m) return hex;
+  const n = parseInt(m[1], 16);
+  const c = (v: number) => Math.max(0, Math.min(255, Math.round(v * (1 - k))));
+  return `rgb(${c((n >> 16) & 255)}, ${c((n >> 8) & 255)}, ${c(n & 255)})`;
+}
+
+/**
+ * Back of the head: whatever the head wears on top stays, and the face below the brow line
+ * becomes the back of the head (hair, or rotten scalp on the infected), with its own ink rim.
+ * Back of the torso: the chest details (badges, ties, buttons) are covered by plain cloth with a seam.
+ */
+export function getBackParts(atlas: UnitPartAtlas, hairColor: string): BackParts {
+  const cached = backCache.get(atlas);
+  if (cached) return cached;
+  const S = ATLAS_SCALE;
+  const W = atlas.head.width;
+  const H = atlas.head.height;
+  const HAIRLINE = 9.3 * S;
+
+  // Head: face filled with hair below the hairline
+  const filled = document.createElement('canvas');
+  filled.width = W;
+  filled.height = H;
+  const fctx = filled.getContext('2d')!;
+  fctx.drawImage(atlas.head, 0, 0);
+  fctx.globalCompositeOperation = 'source-atop';
+  fctx.fillStyle = hairColor;
+  fctx.fillRect(0, HAIRLINE, W, H - HAIRLINE);
+  // a few darker strands and a lighter crown so it reads as hair, not a blob
+  fctx.strokeStyle = shade(hairColor.startsWith('#') ? hairColor : '#3b2416', 0.35);
+  fctx.lineWidth = 0.7 * S;
+  for (let i = 0; i < 4; i++) {
+    const x = (8.6 + i * 2.2) * S;
+    fctx.beginPath();
+    fctx.moveTo(x, HAIRLINE + 0.6 * S);
+    fctx.quadraticCurveTo(x + 0.8 * S, 13.5 * S, x - 0.3 * S, 17 * S);
+    fctx.stroke();
+  }
+  const ink = document.createElement('canvas');
+  ink.width = W;
+  ink.height = H;
+  const ictx = ink.getContext('2d')!;
+  ictx.drawImage(atlas.head, 0, 0);
+  ictx.globalCompositeOperation = 'source-in';
+  ictx.fillStyle = INK;
+  ictx.fillRect(0, 0, W, H);
+
+  const head = document.createElement('canvas');
+  head.width = W;
+  head.height = H;
+  const hctx = head.getContext('2d')!;
+  // ink silhouette, then the hair a touch smaller inside it (an outline around the back of the
+  // head) and the original headgear on top, above the hairline
+  hctx.drawImage(ink, 0, 0);
+  hctx.save();
+  hctx.beginPath();
+  hctx.rect(0, HAIRLINE, W, H - HAIRLINE);
+  hctx.clip();
+  const cx = 12.2 * S;
+  const cy = 12.8 * S;
+  const k = 0.88;
+  hctx.translate(cx, cy);
+  hctx.scale(k, k);
+  hctx.translate(-cx, -cy);
+  hctx.drawImage(filled, 0, 0);
+  hctx.restore();
+  hctx.save();
+  hctx.beginPath();
+  hctx.rect(0, 0, W, HAIRLINE);
+  hctx.clip();
+  hctx.drawImage(atlas.head, 0, 0);
+  hctx.restore();
+
+  // Torso: plain cloth over the chest details, with a back seam
+  const torso = document.createElement('canvas');
+  torso.width = atlas.torso.width;
+  torso.height = atlas.torso.height;
+  const tctx = torso.getContext('2d')!;
+  tctx.drawImage(atlas.torso, 0, 0);
+  tctx.globalCompositeOperation = 'source-atop';
+  tctx.globalAlpha = 0.9;
+  tctx.fillStyle = atlas.shirtColor;
+  tctx.beginPath();
+  tctx.roundRect(7.4 * S, 5.2 * S, 9.4 * S, 12 * S, 2.6 * S);
+  tctx.fill();
+  tctx.globalAlpha = 1;
+  tctx.fillStyle = 'rgba(0, 0, 0, 0.22)';
+  tctx.fillRect(11.7 * S, 6 * S, 0.7 * S, 10.5 * S); // seam
+  tctx.fillRect(8 * S, 5.2 * S, 8.2 * S, 0.9 * S); // collar shadow
+
+  const entry: BackParts = {
+    head,
+    headFlash: makeWhiteFlashClone(head),
+    torso,
+    torsoFlash: makeWhiteFlashClone(torso),
+  };
+  backCache.set(atlas, entry);
+  return entry;
+}
+
+/** Hair colour seen from behind (infected: a darker, rotten scalp). */
+export function backHairColor(subType: string, isZombie: boolean, skinColor: string): string {
+  if (isZombie) return shade(skinColor.startsWith('#') ? skinColor : '#7c8c5a', 0.28);
+  if (subType === 'farmer') return '#e2e8f0';
+  if (subType === 'gunslinger') return '#4a2418';
+  if (subType === 'medic' || subType === 'nurse') return '#7c4a1e';
+  return '#3b2416';
+}

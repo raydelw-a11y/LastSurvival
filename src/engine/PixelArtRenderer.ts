@@ -1,5 +1,15 @@
 import { BiomeType, HERO_WEAPONS, HeroOutfitType, HeroWeaponType, SurvivorType, TacticalItemType, ZombieType } from '../types/game';
-import { getHeroAtlas, getHeroWeaponArt, getUnitAtlas, INK, inkedCircle, inkedRoundRect } from './hdAtlas';
+import {
+  backHairColor,
+  getBackParts,
+  getHeroAtlas,
+  getHeroWeaponArt,
+  getUnitAtlas,
+  INK,
+  inkedCircle,
+  inkedRoundRect,
+  UnitPartAtlas,
+} from './hdAtlas';
 import {
   drawSoftShadow,
   LOGICAL_HEIGHT,
@@ -48,6 +58,13 @@ export interface RenderUnit {
   heroOutfit?: HeroOutfitType;
   /** Hero: gun pitch in radians (+ = down), for 360° aiming. */
   heroAim?: number;
+  /**
+   * THIRD PERSON: which way the unit is seen. Unset = the usual side / three-quarter view;
+   * 'front' = walking at the camera, 'back' = walking away, 'back34' = away and to one side.
+   */
+  view?: 'front' | 'back' | 'back34';
+  /** THIRD PERSON: horizontal squash of the creatures, machines and vehicles turned toward / away from the camera. */
+  viewSquash?: number;
   /** Infested Bus: seconds left with its door open (letting infected out). */
   doorTimer?: number;
   id: string;
@@ -149,6 +166,8 @@ export interface RenderTracer {
   life: number;
   maxLife: number;
   isSniper?: boolean;
+  /** THIRD PERSON: the tracer's ends in 3D (ground x, ground y, height), drawn instead of x1..y2. */
+  tp?: { x1: number; y1: number; z1: number; x2: number; y2: number; z2: number };
 }
 
 export interface RenderShell {
@@ -1703,6 +1722,192 @@ function renderRexRig(
   ctx.restore();
 }
 
+interface FacingRig {
+  back: boolean;
+  flash: boolean;
+  time: number;
+  isSurvivor: boolean;
+  stride: number;
+  bob: number;
+  weaponImg: HTMLCanvasElement;
+  isRanged: boolean;
+}
+
+/** Muzzle flash: a burst at (x, y), bigger when it points at the camera. */
+function drawMuzzleBurst(ctx: CanvasRenderingContext2D, x: number, y: number, r: number) {
+  ctx.fillStyle = '#fb923c';
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#fef08a';
+  ctx.beginPath();
+  ctx.arc(x, y, r * 0.55, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+/**
+ * A humanoid seen straight from the FRONT (walking at the camera) or from the BACK (walking
+ * away): legs side by side, both arms, the face or the back of the head, and the weapon
+ * foreshortened toward / away from the camera.
+ */
+function renderFacingHumanoid(ctx: CanvasRenderingContext2D, unit: RenderUnit, atlas: UnitPartAtlas, a: FacingRig) {
+  const { back, flash, time, isSurvivor, stride, bob } = a;
+  const parts = back ? getBackParts(atlas, backHairColor(unit.subType, !isSurvivor, atlas.skinColor)) : null;
+  const pant = flash ? '#ffffff' : atlas.pantColor;
+  const boot = flash ? '#ffffff' : atlas.bootColor;
+  const shirt = flash ? '#ffffff' : atlas.shirtColor;
+  const skin = flash ? '#ffffff' : atlas.skinColor;
+  const wf = atlas.widthFactor;
+  const legW = 4.0 * wf;
+  const hipX = 2.4 * wf;
+  const shX = 5.4 * wf;
+  const shY = -20.5 - bob;
+  const torsoY = -15.5 - bob;
+  const attacking = unit.state === 'attack';
+  const p = unit.attackProgress;
+  const reloading = unit.state === 'reload';
+  const melee = isSurvivor && !a.isRanged;
+
+  const arm = (x: number, y: number, rot: number, len: number, handR = 1.5) => {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(rot);
+    inkedRoundRect(ctx, -1.8, 0, 3.6, len, 1.5, shirt, undefined, undefined, 1.2);
+    inkedCircle(ctx, 0, len, handR, skin, undefined, 0.9);
+    ctx.restore();
+  };
+  /** The weapon from its grip, turned `rot` and foreshortened along its length by `sx`; returns the muzzle. */
+  const weapon = (x: number, y: number, rot: number, sx: number) => {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(rot);
+    ctx.scale(sx, 0.92);
+    ctx.drawImage(a.weaponImg, -6, -10, 34, 20);
+    ctx.restore();
+    return { x: x + Math.cos(rot) * 27 * sx, y: y + Math.sin(rot) * 27 * sx };
+  };
+  const flame = (x: number, y: number, toCamera: boolean) => {
+    for (let f = 0; f < 5; f++) {
+      const r = toCamera ? 2.5 + f * 1.8 : 3.8 - f * 0.6;
+      const off = toCamera ? f * 2.2 : -f * 3.2;
+      ctx.fillStyle = f < 2 ? '#fef08a' : f < 4 ? '#f97316' : 'rgba(220, 38, 38, 0.78)';
+      ctx.beginPath();
+      ctx.arc(x + Math.sin(time * 30 + f) * 1.2, y + off, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  };
+  const swing = attacking ? -2.3 + p * 3.0 : reloading ? 0.5 : -1.05;
+
+  // Legs side by side; the stepping one lifts
+  for (const sgn of [-1, 1]) {
+    const lift = Math.max(0, sgn * stride) * 2.4;
+    ctx.save();
+    ctx.translate(sgn * hipX, -9 - lift * 0.4);
+    inkedRoundRect(ctx, -legW / 2, 0, legW, 8.0 - lift * 0.25, 1.6, pant, undefined, '#09090b', 1.25);
+    inkedRoundRect(ctx, -legW / 2 - 0.5, 6.0 - lift * 0.5, legW + 1, 3.0, 1.2, boot, '#52525b', undefined, 1.2);
+    ctx.restore();
+  }
+
+  // BACK VIEW: what is held in front of the body is behind it from here
+  if (back) {
+    if (isSurvivor) {
+      if (melee) {
+        weapon(shX - 0.5, shY + 6, swing, 0.85);
+      } else {
+        // gun raised forward: seen from behind it points up past the right shoulder
+        const tip = weapon(shX - 0.8, shY + 1.5, reloading ? -0.7 : -1.32, 0.6);
+        if (attacking && p < 0.4) drawMuzzleBurst(ctx, tip.x, tip.y - 1, 2.6);
+        if (unit.subType === 'flamethrower' && attacking) flame(tip.x, tip.y - 2, false);
+      }
+    } else {
+      // infected arms reaching forward: the claws show above the shoulders
+      const sway = Math.sin(time * 5 + unit.y) * 0.12;
+      arm(shX, shY + 1, -2.55 + sway, attacking ? 8 : 6.5, 1.9);
+      arm(-shX, shY + 1, 2.55 - sway, attacking ? 8 : 6.5, 1.9);
+    }
+  }
+
+  // Torso + head
+  ctx.save();
+  ctx.translate(0, torsoY);
+  ctx.drawImage(parts ? (flash ? parts.torsoFlash : parts.torso) : flash ? atlas.torsoFlash : atlas.torso, -12, -11, 24, 24);
+  ctx.save();
+  ctx.translate(0.5, -9.5);
+  if (parts) ctx.drawImage(flash ? parts.headFlash : parts.head, -12, -13, 24, 24);
+  else ctx.drawImage(flash ? atlas.headFlash : atlas.head, -13.2, -13, 24, 24); // (face centred)
+  ctx.restore();
+  if (unit.subType === 'crit_zombie' && (unit.critTelegraphTimer ?? 0) > 0) {
+    ctx.strokeStyle = 'rgba(239, 68, 68, 0.85)';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.arc(0, -2, 13 + Math.sin(time * 24) * 2, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  if (unit.subType === 'screamer' && unit.hp > 0) {
+    for (let k = 0; k < 2; k++) {
+      const ph = (time * 1.4 + k * 0.5) % 1;
+      ctx.strokeStyle = `rgba(232, 121, 249, ${(0.65 * (1 - ph)).toFixed(3)})`;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.arc(0, -10, Math.max(1, 5 + ph * 15), 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+
+  if (back) {
+    // shoulders and upper arms at the sides of the back
+    if (isSurvivor) {
+      if (melee) {
+        arm(shX, shY, -0.12 + (attacking ? -0.6 : 0), 6.5);
+        arm(-shX, shY, 0.12 + stride * 0.3, 6.5);
+      } else {
+        arm(shX, shY, 2.75, 4.2, 0);
+        arm(-shX, shY, -2.75, 4.2, 0);
+      }
+    }
+    return;
+  }
+
+  // FRONT VIEW: arms and weapon in front of the body, toward the camera
+  if (isSurvivor) {
+    if (melee) {
+      arm(-shX, shY, -0.12 - stride * 0.3, 6.5);
+      const tipAt = weapon(shX + 0.3, shY + 7, swing, 0.85);
+      arm(shX, shY, attacking ? -0.9 + p * 1.6 : 0.12, 6.5);
+      if (attacking && p > 0.2 && p < 0.85 && unit.heroWeapon !== 'grenade') {
+        ctx.strokeStyle = '#fef08a';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.arc(shX, shY + 6, 14, -1.9, 0.6);
+        ctx.stroke();
+      }
+      void tipAt;
+    } else {
+      // gun aimed at the camera: short, muzzle toward us, both hands on it
+      const tip = weapon(1.2, shY + 6.5, reloading ? 1.35 : 1.05, 0.42);
+      arm(shX, shY, 0.62, 5.6);
+      arm(-shX, shY, -0.75, 6.4);
+      inkedCircle(ctx, tip.x, tip.y, 1.5, '#18181b', undefined, 0.8);
+      if (attacking && p < 0.4) drawMuzzleBurst(ctx, tip.x, tip.y, 4.4);
+      if (unit.subType === 'flamethrower' && attacking) flame(tip.x, tip.y, true);
+    }
+  } else {
+    // infected claws reaching at the camera
+    const sway = Math.sin(time * 5 + unit.y) * 0.1;
+    const reach = attacking ? 3 : 0;
+    arm(shX, shY, -0.38 + sway, 4.8 + reach, 2.1);
+    arm(-shX, shY, 0.38 - sway, 4.8 + reach, 2.1);
+    if (attacking && p > 0.25) {
+      ctx.strokeStyle = 'rgba(239, 68, 68, 0.88)';
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      ctx.arc(0, shY + 8, 9, 0.3, Math.PI - 0.3);
+      ctx.stroke();
+    }
+  }
+}
+
 export function renderUnitSprite(
   ctx: CanvasRenderingContext2D,
   unit: RenderUnit,
@@ -1716,6 +1921,13 @@ export function renderUnitSprite(
   if (unit.subType === 'infested_bus') {
     // A whole vehicle: drawn by its own renderer (with its wide health bar)
     if (unit.state === 'dying') return;
+    const sq = unit.viewSquash ?? 1;
+    if (sq !== 1) {
+      ctx.save();
+      ctx.translate(x, 0);
+      ctx.scale(sq, 1);
+      ctx.translate(-x, 0);
+    }
     renderInfestedBus(
       ctx,
       x,
@@ -1729,6 +1941,7 @@ export function renderUnitSprite(
       unit.state === 'attack',
       !unit.isGhost
     );
+    if (sq !== 1) ctx.restore();
     return;
   }
   const atlas = unit.isHero ? getHeroAtlas(unit.heroOutfit) : getUnitAtlas(unit.subType);
@@ -1813,7 +2026,7 @@ export function renderUnitSprite(
     ctx.translate(0, rise);
   }
 
-  ctx.scale(unit.facing * atlas.scale, atlas.scale);
+  ctx.scale(unit.facing * atlas.scale * (unit.viewSquash ?? 1), atlas.scale);
 
   // Dedicated Non-Humanoid HD Rigs
   if (unit.subType === 'hound') {
@@ -1896,6 +2109,20 @@ export function renderUnitSprite(
       armAngle = -0.45 + Math.sin(time * 5 + unit.y) * 0.12;
     }
 
+    if (unit.view === 'front' || unit.view === 'back') {
+      renderFacingHumanoid(ctx, unit, atlas, {
+        back: unit.view === 'back',
+        flash,
+        time,
+        isSurvivor,
+        stride,
+        bob,
+        weaponImg,
+        isRanged,
+      });
+    } else {
+    const back34 = unit.view === 'back34';
+    const backParts = back34 ? getBackParts(atlas, backHairColor(unit.subType, !isSurvivor, atlas.skinColor)) : null;
     armAngle += aimPitch; // hero aims up / down
     const legW = 4.2 * atlas.widthFactor;
 
@@ -1910,66 +2137,206 @@ export function renderUnitSprite(
     // 2. Back Arm (Dual-Wield Off-Hand Pistol for Gunslinger!)
     const isGunslinger = unit.subType === 'gunslinger' || heroWeapon === 'dual_pistol';
     const akimboLeftActive = isGunslinger && Math.floor(unit.animTime * 9) % 2 === 1;
-    ctx.save();
-    if (isGunslinger) {
-      const offHandRecoil =
-        unit.state === 'attack' && akimboLeftActive ? -2.4 * (1 - unit.attackProgress) : 0;
-      const offHandAngle =
-        unit.state === 'reload'
-          ? 0.38
-          : unit.state === 'attack' && akimboLeftActive
-          ? -0.16 * (1 - unit.attackProgress)
-          : -0.06 + stride * 0.08;
-      ctx.translate(4.8 + offHandRecoil, -20.2 - bob);
-      ctx.rotate(offHandAngle);
-      ctx.drawImage(weaponImg, -5, -10, 32, 19);
-      inkedRoundRect(
-        ctx,
-        -2.2,
-        -1.8,
-        5.0,
-        3.9,
-        1.4,
-        flash ? '#ffffff' : atlas.shirtColor,
-        undefined,
-        undefined,
-        1.2
-      );
-      if (unit.state === 'attack' && akimboLeftActive && unit.attackProgress < 0.45) {
-        ctx.fillStyle = '#fef08a';
-        ctx.beginPath();
-        ctx.arc(17.5, -1.2, 2.8, 0, Math.PI * 2);
-        ctx.fill();
+    const drawBackArm = () => {
+      ctx.save();
+      if (isGunslinger) {
+        const offHandRecoil =
+          unit.state === 'attack' && akimboLeftActive ? -2.4 * (1 - unit.attackProgress) : 0;
+        const offHandAngle =
+          unit.state === 'reload'
+            ? 0.38
+            : unit.state === 'attack' && akimboLeftActive
+            ? -0.16 * (1 - unit.attackProgress)
+            : -0.06 + stride * 0.08;
+        ctx.translate(4.8 + offHandRecoil, -20.2 - bob);
+        ctx.rotate(offHandAngle);
+        ctx.drawImage(weaponImg, -5, -10, 32, 19);
+        inkedRoundRect(
+          ctx,
+          -2.2,
+          -1.8,
+          5.0,
+          3.9,
+          1.4,
+          flash ? '#ffffff' : atlas.shirtColor,
+          undefined,
+          undefined,
+          1.2
+        );
+        if (unit.state === 'attack' && akimboLeftActive && unit.attackProgress < 0.45) {
+          ctx.fillStyle = '#fef08a';
+          ctx.beginPath();
+          ctx.arc(17.5, -1.2, 2.8, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else {
+        ctx.translate(-2.5, -18 + bob);
+        ctx.rotate(isSurvivor ? stride * 0.35 : armAngle * 0.85);
+        inkedRoundRect(
+          ctx,
+          -1.8,
+          0,
+          3.6,
+          8.2,
+          1.5,
+          flash ? '#ffffff' : atlas.shirtColor,
+          undefined,
+          undefined,
+          1.2
+        );
       }
-    } else {
-      ctx.translate(-2.5, -18 + bob);
-      ctx.rotate(isSurvivor ? stride * 0.35 : armAngle * 0.85);
-      inkedRoundRect(
-        ctx,
-        -1.8,
-        0,
-        3.6,
-        8.2,
-        1.5,
-        flash ? '#ffffff' : atlas.shirtColor,
-        undefined,
-        undefined,
-        1.2
-      );
-    }
-    ctx.restore();
+      ctx.restore();
+
+    };
+    const drawFrontArm = () => {
+      // 5. Front Arm + Weapon + Combat FX
+      ctx.save();
+      ctx.translate(1.5 + recoilX, -3.5);
+      ctx.rotate(armAngle);
+
+      if (isSurvivor) {
+        // Sniper Precision Laser Sight during Windup
+        if (unit.subType === 'sniper' && unit.state === 'windup') {
+          ctx.strokeStyle = 'rgba(239, 68, 68, 0.72)';
+          ctx.lineWidth = 1.0;
+          ctx.beginPath();
+          ctx.moveTo(22, -1);
+          ctx.lineTo(240, -1);
+          ctx.stroke();
+        }
+
+        ctx.drawImage(weaponImg, -6, -10, 34, 20);
+
+        // HERO reload props in the weapon's frame: falling mag, fresh mag, shells, rocket
+        if (heroCfg && heroCfg.magSize > 0 && unit.state === 'reload') {
+          const rp = unit.reloadProgress;
+          if (heroCfg.reloadPerShell) {
+            if (rp < 0.8) {
+              const t = rp / 0.8;
+              const sx = 3 + 11 * t;
+              const sy = 12 - 9 * t;
+              inkedRoundRect(ctx, sx, sy, 4.4, 2.3, 1, '#dc2626', '#fca5a5', undefined, 0.8);
+              ctx.fillStyle = '#facc15';
+              ctx.fillRect(sx, sy, 1.3, 2.3);
+            }
+          } else if (heroWeapon === 'bazooka') {
+            if (rp > 0.15 && rp < 0.85) {
+              const t = (rp - 0.15) / 0.7;
+              const rx = -18 + 18 * t;
+              inkedRoundRect(ctx, rx, -2.2, 12, 4.4, 2, '#3f6212', '#84cc16', undefined, 1);
+              ctx.fillStyle = '#dc2626';
+              ctx.beginPath();
+              ctx.arc(rx + 12, 0, 2, 0, Math.PI * 2);
+              ctx.fill();
+            }
+          } else {
+            // Magazine well position in this arm frame (atlas coords - (6, 10))
+            const isPistol = heroWeapon === 'pistol' || heroWeapon === 'dual_pistol';
+            const magX = isPistol ? 1.4 : heroWeapon === 'uzi' ? 4.4 : 8.2;
+            const magY = isPistol ? 0 : 1.4;
+            const drawMag = (mx: number, my: number, rot: number, alpha: number) => {
+              ctx.save();
+              ctx.globalAlpha = alpha;
+              ctx.translate(mx + 1.7, my + 3.2);
+              ctx.rotate(rot);
+              inkedRoundRect(ctx, -1.7, -3.2, 3.4, isPistol ? 5.2 : 6.6, 1, '#27272a', '#52525b', undefined, 0.9);
+              ctx.restore();
+            };
+            if (rp < 0.35) {
+              const t = rp / 0.35;
+              drawMag(magX - 1 * t, magY + 18 * t * t, t * 1.2, 1 - t * 0.6); // empty mag drops away
+            } else if (rp < 0.7) {
+              const t = (rp - 0.35) / 0.35;
+              drawMag(magX - 9 * (1 - t), magY + 14 * (1 - t), -0.4 * (1 - t), 1); // fresh mag from the belt
+            }
+          }
+        }
+
+        // Hero firearm muzzle flash (bow and dual pistols handle their own)
+        if (
+          heroCfg &&
+          heroCfg.category === 'ranged' &&
+          heroWeapon !== 'bow' &&
+          heroWeapon !== 'dual_pistol' &&
+          unit.state === 'attack' &&
+          unit.attackProgress < 0.4
+        ) {
+          const big = heroWeapon === 'bazooka' || heroWeapon === 'shotgun' || heroWeapon === 'launcher' || heroWeapon === 'sniper';
+          ctx.fillStyle = '#fb923c';
+          ctx.beginPath();
+          ctx.ellipse(big ? 33 : 29, -0.5, big ? 6 : 4, big ? 3.6 : 2.4, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#fef08a';
+          ctx.beginPath();
+          ctx.arc(big ? 31 : 27.5, -0.5, big ? 2.6 : 1.7, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        inkedRoundRect(ctx, -2, -2, 5.2, 4.2, 1.5, flash ? '#ffffff' : atlas.shirtColor, undefined, undefined, 1.2);
+
+        // Dual-Pistol Main-Hand Muzzle Flash on alternating shots
+        if (isGunslinger && unit.state === 'attack' && !akimboLeftActive && unit.attackProgress < 0.45) {
+          ctx.fillStyle = '#fef08a';
+          ctx.beginPath();
+          ctx.arc(17.5, -1.2, 3.0, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // Flamethrower Continuous Multi-Layer Jet!
+        if (unit.subType === 'flamethrower' && unit.state === 'attack') {
+          for (let f = 0; f < 6; f++) {
+            const dist = 24 + f * 12 + ((time * 90 + f * 7) % 10);
+            const spread = 3.2 + f * 2.1;
+            const jitter = Math.sin(time * 28 + f * 1.7) * 2.5;
+            ctx.fillStyle = f < 2 ? '#fef08a' : f < 4 ? '#f97316' : 'rgba(220, 38, 38, 0.78)';
+            ctx.beginPath();
+            ctx.arc(dist, jitter, spread, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        } else if (!isRanged && unit.state === 'attack' && unit.attackProgress > 0.2 && unit.attackProgress < 0.85) {
+          // Crisp Illustrated Melee Slash Arc! (the hero's grenade throw has no slash)
+          if (!heroCfg || heroCfg.category !== 'thrown') {
+            ctx.strokeStyle = heroWeapon === 'katana' ? '#e0f2fe' : heroWeapon === 'chainsaw' ? '#fca5a5' : heroWeapon === 'sword' ? '#fde68a' : unit.subType === 'juggernaut' ? '#38bdf8' : '#fef08a';
+            ctx.lineWidth = heroCfg?.category === 'melee' ? 3.4 : unit.subType === 'juggernaut' ? 3.2 : 2.2;
+            ctx.beginPath();
+            ctx.arc(14, 2, heroWeapon === 'katana' ? 25 : heroCfg?.category === 'melee' ? 21 : 15, -0.95, 0.85);
+            ctx.stroke();
+          }
+        }
+      } else {
+        // Zombie Front Claw Arm + Slash Arc
+        inkedRoundRect(ctx, -1.8, -1.8, 9.5, 3.8, 1.6, flash ? '#ffffff' : atlas.skinColor, undefined, undefined, 1.25);
+        if (unit.state === 'attack' && unit.attackProgress > 0.25) {
+          ctx.strokeStyle = 'rgba(239, 68, 68, 0.88)';
+          ctx.lineWidth = 2.0;
+          ctx.beginPath();
+          ctx.arc(8, 2, 11, -0.8, 0.8);
+          ctx.stroke();
+        }
+      }
+      ctx.restore(); // end Front Arm
+    };
+
+    drawBackArm();
 
     // 3. Articulated Torso (4x Atlas)
     ctx.save();
     ctx.translate(recoilX * 0.4, -15.5 - bob);
     ctx.rotate(torsoLean);
-    ctx.drawImage(flash ? atlas.torsoFlash : atlas.torso, -12, -11, 24, 24);
+    // (seen three-quarters from behind, the arms and the weapon are behind the body)
+    if (back34) drawFrontArm();
+    ctx.drawImage(
+      backParts ? (flash ? backParts.torsoFlash : backParts.torso) : flash ? atlas.torsoFlash : atlas.torso,
+      -12,
+      -11,
+      24,
+      24
+    );
 
     // 4. Expressive Head (4x Atlas)
     ctx.save();
     ctx.translate(0.5, -9.5);
     ctx.rotate(torsoLean * 0.4);
-    ctx.drawImage(flash ? atlas.headFlash : atlas.head, -12, -13, 24, 24);
+    ctx.drawImage(backParts ? (flash ? backParts.headFlash : backParts.head) : flash ? atlas.headFlash : atlas.head, -12, -13, 24, 24);
     ctx.restore();
 
     // Berserker Critical Aura Ring
@@ -1993,131 +2360,7 @@ export function renderUnitSprite(
       }
     }
 
-    // 5. Front Arm + Weapon + Combat FX
-    ctx.save();
-    ctx.translate(1.5 + recoilX, -3.5);
-    ctx.rotate(armAngle);
-
-    if (isSurvivor) {
-      // Sniper Precision Laser Sight during Windup
-      if (unit.subType === 'sniper' && unit.state === 'windup') {
-        ctx.strokeStyle = 'rgba(239, 68, 68, 0.72)';
-        ctx.lineWidth = 1.0;
-        ctx.beginPath();
-        ctx.moveTo(22, -1);
-        ctx.lineTo(240, -1);
-        ctx.stroke();
-      }
-
-      ctx.drawImage(weaponImg, -6, -10, 34, 20);
-
-      // HERO reload props in the weapon's frame: falling mag, fresh mag, shells, rocket
-      if (heroCfg && heroCfg.magSize > 0 && unit.state === 'reload') {
-        const rp = unit.reloadProgress;
-        if (heroCfg.reloadPerShell) {
-          if (rp < 0.8) {
-            const t = rp / 0.8;
-            const sx = 3 + 11 * t;
-            const sy = 12 - 9 * t;
-            inkedRoundRect(ctx, sx, sy, 4.4, 2.3, 1, '#dc2626', '#fca5a5', undefined, 0.8);
-            ctx.fillStyle = '#facc15';
-            ctx.fillRect(sx, sy, 1.3, 2.3);
-          }
-        } else if (heroWeapon === 'bazooka') {
-          if (rp > 0.15 && rp < 0.85) {
-            const t = (rp - 0.15) / 0.7;
-            const rx = -18 + 18 * t;
-            inkedRoundRect(ctx, rx, -2.2, 12, 4.4, 2, '#3f6212', '#84cc16', undefined, 1);
-            ctx.fillStyle = '#dc2626';
-            ctx.beginPath();
-            ctx.arc(rx + 12, 0, 2, 0, Math.PI * 2);
-            ctx.fill();
-          }
-        } else {
-          // Magazine well position in this arm frame (atlas coords - (6, 10))
-          const isPistol = heroWeapon === 'pistol' || heroWeapon === 'dual_pistol';
-          const magX = isPistol ? 1.4 : heroWeapon === 'uzi' ? 4.4 : 8.2;
-          const magY = isPistol ? 0 : 1.4;
-          const drawMag = (mx: number, my: number, rot: number, alpha: number) => {
-            ctx.save();
-            ctx.globalAlpha = alpha;
-            ctx.translate(mx + 1.7, my + 3.2);
-            ctx.rotate(rot);
-            inkedRoundRect(ctx, -1.7, -3.2, 3.4, isPistol ? 5.2 : 6.6, 1, '#27272a', '#52525b', undefined, 0.9);
-            ctx.restore();
-          };
-          if (rp < 0.35) {
-            const t = rp / 0.35;
-            drawMag(magX - 1 * t, magY + 18 * t * t, t * 1.2, 1 - t * 0.6); // empty mag drops away
-          } else if (rp < 0.7) {
-            const t = (rp - 0.35) / 0.35;
-            drawMag(magX - 9 * (1 - t), magY + 14 * (1 - t), -0.4 * (1 - t), 1); // fresh mag from the belt
-          }
-        }
-      }
-
-      // Hero firearm muzzle flash (bow and dual pistols handle their own)
-      if (
-        heroCfg &&
-        heroCfg.category === 'ranged' &&
-        heroWeapon !== 'bow' &&
-        heroWeapon !== 'dual_pistol' &&
-        unit.state === 'attack' &&
-        unit.attackProgress < 0.4
-      ) {
-        const big = heroWeapon === 'bazooka' || heroWeapon === 'shotgun' || heroWeapon === 'launcher' || heroWeapon === 'sniper';
-        ctx.fillStyle = '#fb923c';
-        ctx.beginPath();
-        ctx.ellipse(big ? 33 : 29, -0.5, big ? 6 : 4, big ? 3.6 : 2.4, 0, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = '#fef08a';
-        ctx.beginPath();
-        ctx.arc(big ? 31 : 27.5, -0.5, big ? 2.6 : 1.7, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      inkedRoundRect(ctx, -2, -2, 5.2, 4.2, 1.5, flash ? '#ffffff' : atlas.shirtColor, undefined, undefined, 1.2);
-
-      // Dual-Pistol Main-Hand Muzzle Flash on alternating shots
-      if (isGunslinger && unit.state === 'attack' && !akimboLeftActive && unit.attackProgress < 0.45) {
-        ctx.fillStyle = '#fef08a';
-        ctx.beginPath();
-        ctx.arc(17.5, -1.2, 3.0, 0, Math.PI * 2);
-        ctx.fill();
-      }
-
-      // Flamethrower Continuous Multi-Layer Jet!
-      if (unit.subType === 'flamethrower' && unit.state === 'attack') {
-        for (let f = 0; f < 6; f++) {
-          const dist = 24 + f * 12 + ((time * 90 + f * 7) % 10);
-          const spread = 3.2 + f * 2.1;
-          const jitter = Math.sin(time * 28 + f * 1.7) * 2.5;
-          ctx.fillStyle = f < 2 ? '#fef08a' : f < 4 ? '#f97316' : 'rgba(220, 38, 38, 0.78)';
-          ctx.beginPath();
-          ctx.arc(dist, jitter, spread, 0, Math.PI * 2);
-          ctx.fill();
-        }
-      } else if (!isRanged && unit.state === 'attack' && unit.attackProgress > 0.2 && unit.attackProgress < 0.85) {
-        // Crisp Illustrated Melee Slash Arc! (the hero's grenade throw has no slash)
-        if (!heroCfg || heroCfg.category !== 'thrown') {
-          ctx.strokeStyle = heroWeapon === 'katana' ? '#e0f2fe' : heroWeapon === 'chainsaw' ? '#fca5a5' : heroWeapon === 'sword' ? '#fde68a' : unit.subType === 'juggernaut' ? '#38bdf8' : '#fef08a';
-          ctx.lineWidth = heroCfg?.category === 'melee' ? 3.4 : unit.subType === 'juggernaut' ? 3.2 : 2.2;
-          ctx.beginPath();
-          ctx.arc(14, 2, heroWeapon === 'katana' ? 25 : heroCfg?.category === 'melee' ? 21 : 15, -0.95, 0.85);
-          ctx.stroke();
-        }
-      }
-    } else {
-      // Zombie Front Claw Arm + Slash Arc
-      inkedRoundRect(ctx, -1.8, -1.8, 9.5, 3.8, 1.6, flash ? '#ffffff' : atlas.skinColor, undefined, undefined, 1.25);
-      if (unit.state === 'attack' && unit.attackProgress > 0.25) {
-        ctx.strokeStyle = 'rgba(239, 68, 68, 0.88)';
-        ctx.lineWidth = 2.0;
-        ctx.beginPath();
-        ctx.arc(8, 2, 11, -0.8, 0.8);
-        ctx.stroke();
-      }
-    }
-    ctx.restore(); // end Front Arm
+    if (!back34) drawFrontArm();
     ctx.restore(); // end Torso
 
     // 6. Front Leg & Boot
@@ -2127,6 +2370,7 @@ export function renderUnitSprite(
     inkedRoundRect(ctx, -legW * 0.5, 0, legW, 8.4, 1.6, flash ? '#ffffff' : atlas.pantColor, undefined, '#09090b', 1.25);
     inkedRoundRect(ctx, -legW * 0.5, 6.4, legW + 1.5, 3.0, 1.2, flash ? '#ffffff' : atlas.bootColor, '#52525b', undefined, 1.2);
     ctx.restore();
+    }
   }
 
   ctx.restore(); // End unit coordinate transform
