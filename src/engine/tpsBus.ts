@@ -36,6 +36,8 @@ export interface TpsBusState {
   door: number;
   ramming: boolean;
   billFiring: number;
+  /** Convoy: where Bill last fired (world x, y); his rifle points there. */
+  billAim?: { x: number; y: number } | null;
   spiked: boolean;
   welded: boolean;
 }
@@ -423,27 +425,298 @@ export function drawTpsBus(ctx: CanvasRenderingContext2D, cam: TpsCam, depthW: n
   if (camH > B.roofH) {
     texQuad(ctx, cam, f.roof, 0, 0, f.roof.width, f.roof.height, P(B.back, -halfW, B.roofH), P(B.cabinFront, -halfW, B.roofH), P(B.back, halfW, B.roofH), P(B.cabinFront, halfW, B.roofH), 6);
   }
-  // What rides on the roof (Bill, the drum and crate / the infected in the hatch) stands up on it
-  const top = tpsProject(cam, P(-20, 0, B.roofH).x, P(-20, 0, B.roofH).y, B.roofH);
-  if (top) {
-    const camRx = -cam.fz; // world +x seen toward the right of the screen?
-    const across = st.dir * camRx; // > 0: hood toward the right of the screen
-    const squash = Math.max(0.42, Math.abs(cam.fz));
-    const art = across >= 0 ? side.right : side.left;
-    const propH = (ART.roofTop - ART.top) * S;
-    const propW = art.width;
-    const wUnits = (ART.x1 - ART.x0) * squash;
-    const hUnits = ART.roofTop - ART.top;
-    // the roof's middle (art x ≈ 59) sits over the point
-    const midArt = (59 - ART.x0) / (ART.x1 - ART.x0);
-    const ax = across >= 0 ? midArt : 1 - midArt;
-    ctx.save();
-    ctx.translate(top.sx, top.sy);
-    ctx.scale(top.s, top.s);
-    ctx.drawImage(art, 0, 0, propW, propH, -wUnits * ax, -hUnits + 1, wUnits, hUnits);
-    ctx.restore();
-  }
+  // What rides on the roof (Bill, the drum and crate / the infected in the hatch), built in 3D
+  drawRoofRiders(ctx, cam, st, P, camU, camV, camH);
   return tpsProject(cam, st.cx, st.cy, B.roofH + 44);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Roof riders: small solid shapes (boxes, upright cylinders, balls, rods) in the bus's frame
+// ---------------------------------------------------------------------------------------------
+type BusPt = (u: number, v: number, h: number) => P3;
+interface Scr {
+  sx: number;
+  sy: number;
+  s: number;
+}
+const ROOF = TPS_BUS.roofH;
+/** Bill in the roof hatch: his spot (u along the hood, v across), and his rifle's length. */
+const BILL = { u: 11, v: 0, rifle: 26, shoulderH: ROOF + 9 };
+
+function shade(hex: string, k: number): string {
+  const n = parseInt(hex.slice(1), 16);
+  const ch = (c: number) => Math.max(0, Math.min(255, Math.round(k >= 0 ? c + (255 - c) * k : c * (1 + k))));
+  return `rgb(${ch((n >> 16) & 255)}, ${ch((n >> 8) & 255)}, ${ch(n & 255)})`;
+}
+
+/** Which way Bill's rifle points, in the bus's frame (unit vector along u, v). */
+function billDir(st: TpsBusState, depthW: number) {
+  if (!st.billAim) return { du: 1, dv: 0.25 };
+  const du = (st.billAim.x - st.cx) * st.dir - BILL.u;
+  const dv = (st.billAim.y - st.cy) * depthW * st.dir - BILL.v;
+  const l = Math.hypot(du, dv);
+  return l > 1 ? { du: du / l, dv: dv / l } : { du: 1, dv: 0 };
+}
+
+/** THIRD PERSON: the tip of Bill's rifle in the world (shots leave from it). */
+export function tpsBillMuzzle(st: TpsBusState, depthW: number): P3 {
+  const d = billDir(st, depthW);
+  const u = BILL.u + d.du * (BILL.rifle + 4) - d.dv * 4;
+  const v = BILL.v + d.dv * (BILL.rifle + 4) + d.du * 4;
+  return { x: st.cx + st.dir * u, y: st.cy + (st.dir * v) / depthW, h: BILL.shoulderH };
+}
+
+function drawRoofRiders(
+  ctx: CanvasRenderingContext2D,
+  cam: TpsCam,
+  st: TpsBusState,
+  P: BusPt,
+  camU: number,
+  camV: number,
+  camH: number
+) {
+  const fl = st.flash;
+  const col = (c: string) => (fl ? '#ffffff' : c);
+  const pr = (u: number, v: number, h: number): Scr | null => {
+    const q = P(u, v, h);
+    return tpsProject(cam, q.x, q.y, q.h);
+  };
+  const dist = (u: number, v: number, h: number) => Math.hypot(u - camU, v - camV, h - camH);
+  const poly = (pts: (Scr | null)[], fill: string, lw: number, ink = true) => {
+    if (pts.some((q) => !q)) return;
+    ctx.beginPath();
+    pts.forEach((q, i) => (i ? ctx.lineTo(q!.sx, q!.sy) : ctx.moveTo(q!.sx, q!.sy)));
+    ctx.closePath();
+    ctx.fillStyle = fill;
+    ctx.fill();
+    if (ink) {
+      ctx.lineWidth = lw;
+      ctx.strokeStyle = INK;
+      ctx.stroke();
+    }
+  };
+  const lwAt = (u: number, v: number, h: number, w: number) => Math.max(0.6, w * (pr(u, v, h)?.s ?? 0.3));
+  /** A box from (u0, v0, h0) to (u1, v1, h1): the faces the camera sees, lit from above. */
+  const box = (u0: number, u1: number, v0: number, v1: number, h0: number, h1: number, c: string) => {
+    const lw = lwAt((u0 + u1) / 2, (v0 + v1) / 2, h1, 1.1);
+    const base = col(c);
+    if (camU < u0) poly([pr(u0, v0, h1), pr(u0, v1, h1), pr(u0, v1, h0), pr(u0, v0, h0)], fl ? base : shade(c, -0.18), lw);
+    if (camU > u1) poly([pr(u1, v0, h1), pr(u1, v1, h1), pr(u1, v1, h0), pr(u1, v0, h0)], fl ? base : shade(c, -0.08), lw);
+    if (camV < v0) poly([pr(u0, v0, h1), pr(u1, v0, h1), pr(u1, v0, h0), pr(u0, v0, h0)], fl ? base : shade(c, -0.25), lw);
+    if (camV > v1) poly([pr(u0, v1, h1), pr(u1, v1, h1), pr(u1, v1, h0), pr(u0, v1, h0)], base, lw);
+    if (camH > h1) poly([pr(u0, v0, h1), pr(u1, v0, h1), pr(u1, v1, h1), pr(u0, v1, h1)], fl ? base : shade(c, 0.22), lw);
+  };
+  /** An upright cylinder: its side (shaded round) and its top. */
+  const cyl = (u: number, v: number, r: number, h0: number, h1: number, c: string, top: string, ribs: number[] = []) => {
+    const N = 16;
+    const lw = lwAt(u, v, h1, 1.1);
+    const toCam = Math.atan2(camV - v, camU - u);
+    const vis: number[] = [];
+    for (let i = 0; i < N; i++) {
+      const a = ((i + 0.5) / N) * Math.PI * 2;
+      if (Math.cos(a - toCam) > 0) vis.push(i);
+    }
+    // (start the visible run where it begins, so it is one strip)
+    while (vis.length && vis.length < N && vis[0] === 0 && vis[vis.length - 1] === N - 1) vis.unshift(vis.pop()! - N);
+    const ring = (i: number, h: number) => {
+      const a = (i / N) * Math.PI * 2;
+      return pr(u + Math.cos(a) * r, v + Math.sin(a) * r, h);
+    };
+    for (const i of vis) {
+      const a = ((i + 0.5) / N) * Math.PI * 2;
+      const lit = Math.cos(a - toCam - 0.7);
+      poly([ring(i, h1), ring(i + 1, h1), ring(i + 1, h0), ring(i, h0)], fl ? '#ffffff' : shade(c, lit * 0.22 - 0.06), 0, false);
+    }
+    if (vis.length) {
+      const first = vis[0];
+      const last = vis[vis.length - 1] + 1;
+      for (const hr of ribs) {
+        const pts: (Scr | null)[] = [];
+        for (let i = first; i <= last; i++) pts.push(ring(i, hr));
+        if (pts.every((q) => q)) {
+          ctx.beginPath();
+          pts.forEach((q, k) => (k ? ctx.lineTo(q!.sx, q!.sy) : ctx.moveTo(q!.sx, q!.sy)));
+          ctx.lineWidth = lw * 0.8;
+          ctx.strokeStyle = INK;
+          ctx.stroke();
+        }
+      }
+      const outline: (Scr | null)[] = [];
+      for (let i = first; i <= last; i++) outline.push(ring(i, h1));
+      for (let i = last; i >= first; i--) outline.push(ring(i, h0));
+      if (outline.every((q) => q)) {
+        ctx.beginPath();
+        outline.forEach((q, k) => (k ? ctx.lineTo(q!.sx, q!.sy) : ctx.moveTo(q!.sx, q!.sy)));
+        ctx.closePath();
+        ctx.lineWidth = lw;
+        ctx.strokeStyle = INK;
+        ctx.stroke();
+      }
+    }
+    if (camH > h1) {
+      const pts: (Scr | null)[] = [];
+      for (let i = 0; i < N; i++) pts.push(ring(i, h1));
+      poly(pts, col(top), lw);
+    }
+  };
+  const ball = (u: number, v: number, h: number, r: number, c: string, hi: string) => {
+    const q = pr(u, v, h);
+    if (!q) return null;
+    const R = Math.max(0.8, r * q.s);
+    ctx.beginPath();
+    ctx.arc(q.sx, q.sy, R, 0, Math.PI * 2);
+    ctx.fillStyle = col(c);
+    ctx.fill();
+    ctx.lineWidth = Math.max(0.6, 1.1 * q.s);
+    ctx.strokeStyle = INK;
+    ctx.stroke();
+    if (!fl) {
+      ctx.beginPath();
+      ctx.arc(q.sx - R * 0.3, q.sy - R * 0.35, R * 0.38, 0, Math.PI * 2);
+      ctx.fillStyle = hi;
+      ctx.fill();
+    }
+    return { q, R };
+  };
+  const rod = (a: P3, b: P3, w: number, c: string) => {
+    const qa = pr(a.x, a.y, a.h);
+    const qb = pr(b.x, b.y, b.h);
+    if (!qa || !qb) return;
+    const W = Math.max(0.8, w * (qa.s + qb.s) * 0.5);
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(qa.sx, qa.sy);
+    ctx.lineTo(qb.sx, qb.sy);
+    ctx.strokeStyle = INK;
+    ctx.lineWidth = W + Math.max(1, 1.8 * qa.s);
+    ctx.stroke();
+    ctx.strokeStyle = col(c);
+    ctx.lineWidth = W;
+    ctx.stroke();
+  };
+  // (rods and balls take bus-frame points: x = u, y = v, h)
+  const at = (u: number, v: number, h: number): P3 => ({ x: u, y: v, h });
+
+  const parts: { d: number; draw: () => void }[] = [];
+  if (st.kind === 'convoy') {
+    // Luggage rack (rails on short legs) with the red drum and the military crate on it
+    parts.push({
+      d: dist(-48, 0, ROOF) + 60,
+      draw: () => {
+        const h = ROOF + 4;
+        const c = '#3f3f46';
+        for (const [u, v] of [[-76, -32], [-22, -32], [-76, 32], [-22, 32]]) rod(at(u, v, ROOF), at(u, v, h), 1.4, c);
+        rod(at(-76, -32, h), at(-22, -32, h), 1.6, c);
+        rod(at(-76, 32, h), at(-22, 32, h), 1.6, c);
+        rod(at(-76, -32, h), at(-76, 32, h), 1.6, c);
+        rod(at(-22, -32, h), at(-22, 32, h), 1.6, c);
+        for (const u of [-58, -40]) rod(at(u, -32, h), at(u, 32, h), 1.2, c);
+      },
+    });
+    parts.push({
+      d: dist(-64, -14, ROOF + 14),
+      draw: () => {
+        cyl(-64, -14, 9, ROOF + 4, ROOF + 24, '#dc2626', '#f87171', [ROOF + 10, ROOF + 17]);
+        // hazard diamond on the side facing the camera
+        const a = Math.atan2(camV + 14, camU + 64);
+        const c = pr(-64 + Math.cos(a) * 9.2, -14 + Math.sin(a) * 9.2, ROOF + 13.5);
+        if (c && !fl) {
+          const r = 3.4 * c.s;
+          ctx.beginPath();
+          ctx.moveTo(c.sx, c.sy - r);
+          ctx.lineTo(c.sx + r * 0.9, c.sy);
+          ctx.lineTo(c.sx, c.sy + r);
+          ctx.lineTo(c.sx - r * 0.9, c.sy);
+          ctx.closePath();
+          ctx.fillStyle = '#fde047';
+          ctx.fill();
+          ctx.lineWidth = Math.max(0.5, 0.9 * c.s);
+          ctx.strokeStyle = INK;
+          ctx.stroke();
+        }
+      },
+    });
+    parts.push({ d: dist(-41, 10, ROOF + 9), draw: () => box(-51, -31, 2, 18, ROOF + 4, ROOF + 14, '#4d5c3b') });
+    // Sheriff Bill in the roof hatch, his rifle toward what he shoots
+    const bd = billDir(st, cam.depthW);
+    const rec = st.billFiring > 0 ? -2.8 : 0;
+    const bu = BILL.u + bd.du * rec;
+    const bv = BILL.v + bd.dv * rec;
+    parts.push({
+      d: dist(BILL.u, BILL.v, ROOF + 10),
+      draw: () => {
+        box(BILL.u - 13, BILL.u + 11, -12, 12, ROOF, ROOF + 3, '#eab308'); // hatch rim
+        // (across = to Bill's left, the side his rifle is held)
+        const su = bu - bd.dv * 4;
+        const sv = bv + bd.du * 4;
+        const tipU = su + bd.du * BILL.rifle;
+        const tipV = sv + bd.dv * BILL.rifle;
+        const gripBack = at(su - bd.du * 5, sv - bd.dv * 5, BILL.shoulderH);
+        const tip = at(tipU, tipV, BILL.shoulderH);
+        const rifleFar = dist(tipU, tipV, BILL.shoulderH) > dist(bu, bv, BILL.shoulderH);
+        const rifle = () => {
+          rod(gripBack, tip, 3.0, '#334155');
+          rod(at(su + bd.du * 4, sv + bd.dv * 4, BILL.shoulderH), at(su + bd.du * 4, sv + bd.dv * 4, BILL.shoulderH - 4), 2.2, '#57534e');
+          if (st.billFiring > 0) {
+            ball(tipU + bd.du * 5, tipV + bd.dv * 5, BILL.shoulderH, 5, '#f97316', '#fef08a');
+          }
+        };
+        if (rifleFar) rifle();
+        cyl(bu, bv, 6, ROOF + 1, ROOF + 13, '#57534e', '#78716c'); // coat
+        // arms out to the rifle
+        rod(at(bu + bd.dv * 5, bv - bd.du * 5, ROOF + 11), at(su + bd.du * 9, sv + bd.dv * 9, BILL.shoulderH - 1), 2.6, '#57534e');
+        rod(at(su, sv, ROOF + 11), at(su + bd.du * 2, sv + bd.dv * 2, BILL.shoulderH - 1), 2.6, '#57534e');
+        ball(bu, bv, ROOF + 18, 5, '#f2b888', '#fed7aa'); // head
+        cyl(bu, bv, 9.5, ROOF + 21.5, ROOF + 23, '#e7e5e4', '#ffffff'); // hat brim
+        cyl(bu, bv, 5.5, ROOF + 23, ROOF + 28.5, '#f8fafc', '#ffffff'); // crown
+        if (!rifleFar) rifle();
+      },
+    });
+  } else {
+    // Infested Bus: the torn hatch with two heads in it, and arms clawing out of the roof
+    parts.push({
+      d: dist(-14, 0, ROOF + 6),
+      draw: () => {
+        box(-27, -1, -10, 10, ROOF, ROOF + 4, '#3f6212');
+        const heads: [number, number, number, number, string][] = [
+          [-20, -3, ROOF + 8, 5, '#7c9a6d'],
+          [-8, 3, ROOF + 7.5, 4.6, '#6d8764'],
+        ];
+        heads.sort((a, b) => dist(b[0], b[1], b[2]) - dist(a[0], a[1], a[2]));
+        for (const [u, v, h, r, c] of heads) {
+          const hb = ball(u, v, h, r, c, '#a3be8c');
+          if (hb && !fl) {
+            ctx.fillStyle = '#ef4444';
+            const e = Math.max(0.9, 1.4 * hb.q.s);
+            ctx.fillRect(hb.q.sx - hb.R * 0.45 - e / 2, hb.q.sy - hb.R * 0.15, e, e);
+            ctx.fillRect(hb.q.sx + hb.R * 0.25 - e / 2, hb.q.sy - hb.R * 0.15, e, e);
+          }
+        }
+      },
+    });
+    for (let k = 0; k < 3; k++) {
+      const u0 = -59 + k * 30;
+      const v0 = [-14, 9, -5][k];
+      const reach = Math.sin(st.time * 4 + k * 1.7) * 3;
+      const rot = -0.5 + k * 0.45 + Math.sin(st.time * 3 + k) * 0.15;
+      const len = 15 + reach;
+      const tu = u0 + Math.sin(rot) * len;
+      const tv = v0 + Math.sin(rot * 1.7 + k) * 3;
+      const th = ROOF + Math.cos(rot) * len;
+      parts.push({
+        d: dist(u0, v0, ROOF + 8),
+        draw: () => {
+          rod(at(u0, v0, ROOF), at(tu, tv, th), 4.0, '#7c9a6d');
+          ball(tu, tv, th + 1, 2.6, '#7c9a6d', '#a3be8c');
+        },
+      });
+    }
+  }
+  parts.sort((a, b) => b.d - a.d);
+  ctx.save();
+  ctx.lineJoin = 'round';
+  for (const p of parts) p.draw();
+  ctx.restore();
 }
 
 /** Health bar (and the Infested Bus's name) over a bus model, at the screen point `at`. */

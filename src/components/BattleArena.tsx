@@ -75,7 +75,7 @@ import {
   BARRICADE_FLAT_SPACING,
 } from '../engine/PixelArtRenderer';
 import { FieldGeom, getBakedBiomeCanvas, NORMAL_FIELD, SIEGE_FIELD } from '../engine/hdEnvironment';
-import { drawTpsBus, drawTpsBusBar, TPS_BUS, TpsBusState } from '../engine/tpsBus';
+import { drawTpsBus, drawTpsBusBar, TPS_BUS, TpsBusState, tpsBillMuzzle } from '../engine/tpsBus';
 import {
   drawTpsSky,
   makeTpsCam,
@@ -206,6 +206,9 @@ const TACTICAL_ORDER: TacticalItemType[] = ['blue_barrel', 'red_barrel', 'medkit
 /** With a keyboard (a mouse/trackpad, not a phone), each button shows the key that does the same. */
 const SHOW_KEYS =
   typeof window !== 'undefined' && !!window.matchMedia && window.matchMedia('(hover: hover) and (pointer: fine)').matches;
+/** THIRD PERSON: the browser can hold the mouse (pointer lock), so the camera never runs out of screen. */
+const TPS_CAN_LOCK =
+  typeof document !== 'undefined' && typeof HTMLCanvasElement !== 'undefined' && 'requestPointerLock' in HTMLCanvasElement.prototype;
 /** Small keycap tag in a corner of a button (the button must be positioned). */
 const KeyCap: React.FC<{ k: string; className?: string }> = ({ k, className = '-top-1.5 -right-1.5' }) =>
   SHOW_KEYS ? (
@@ -938,6 +941,11 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
   });
   const [heroRespawnIn, setHeroRespawnIn] = useState<number>(0);
   const [weaponMenu, setWeaponMenu] = useState<HeroWeaponCategory | null>(null);
+  // THIRD PERSON: the game holds the mouse (pointer lock) — it turns the camera and stays inside
+  const [tpLocked, setTpLocked] = useState(false);
+  // (the browser refused to hold it: the free mouse turns the camera as before)
+  const tpLockFailedRef = useRef(false);
+  const tpsUseLock = () => TPS_CAN_LOCK && !tpLockFailedRef.current;
   // BARRACKS panel: open on the Barracks the player tapped (what it trains, on / off)
   const [barracksMenu, setBarracksMenu] = useState<null | {
     id: string;
@@ -1011,6 +1019,8 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     medkitTickTimer: 0,
     billShotTimer: 1.6,
     billFiringVisual: 0,
+    /** THIRD PERSON: where Bill last fired (his rifle points there). */
+    billAimAt: null as null | { x: number; y: number },
     billBarrageActiveTimer: 0,
     unitCooldowns: { ...INITIAL_UNIT_COOLDOWNS } as Record<SurvivorType, number>,
     itemCooldowns: {
@@ -2252,13 +2262,21 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       sim.tpElev = clampN(sim.tpElev + e.movementY * TPS.elevPerPx, TPS.elevMin, TPS.elevMax);
     };
     const onLock = () => {
-      if (document.pointerLockElement !== canvasRef.current) simRef.current.tpUnlockedAt = performance.now();
+      const locked = document.pointerLockElement === canvasRef.current;
+      if (!locked) simRef.current.tpUnlockedAt = performance.now();
+      else simRef.current.tpPointer = null;
+      setTpLocked(locked);
+    };
+    const onLockError = () => {
+      tpLockFailedRef.current = true;
     };
     document.addEventListener('mousemove', onMove);
     document.addEventListener('pointerlockchange', onLock);
+    document.addEventListener('pointerlockerror', onLockError);
     return () => {
       document.removeEventListener('mousemove', onMove);
       document.removeEventListener('pointerlockchange', onLock);
+      document.removeEventListener('pointerlockerror', onLockError);
       if (document.pointerLockElement === canvasRef.current) document.exitPointerLock();
       tpsGroundRef.current?.dispose();
       tpsGroundRef.current = null;
@@ -2721,7 +2739,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       if (e.pointerType !== 'touch') {
         // THIRD PERSON, mouse: moving the pointer over the battlefield turns / tilts the camera
         // that way (not while it is choosing where an item drops)
-        if (!sim.draggingItem && !barracksMenuRef.current && document.pointerLockElement !== canvasRef.current) {
+        if (!tpsUseLock() && !sim.draggingItem && !barracksMenuRef.current && document.pointerLockElement !== canvasRef.current) {
           sim.tpYaw += e.movementX * TPS.mouseYawPerPx;
           sim.tpElev = clampN(sim.tpElev + e.movementY * TPS.mouseElevPerPx, TPS.elevMin, TPS.elevMax);
         }
@@ -2883,6 +2901,19 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     if (!barracksMenuRef.current) return;
     barracksMenuRef.current = null;
     setBarracksMenu(null);
+    tpsLockMouse(); // THIRD PERSON: the game takes the mouse back
+  };
+  /** THIRD PERSON: the game holds the mouse (only from a click or key press; never over a menu). */
+  const tpsLockMouse = () => {
+    const canvas = canvasRef.current;
+    if (!thirdPerson || !tpsUseLock() || !canvas || document.pointerLockElement === canvas) return;
+    if (barracksMenuRef.current) return;
+    try {
+      const r = canvas.requestPointerLock() as unknown;
+      if (r && typeof (r as Promise<void>).catch === 'function') (r as Promise<void>).catch(() => {});
+    } catch {
+      // (not from a click / key press: the next click takes the mouse)
+    }
   };
   /** Shows the panel of the Barracks with that id (nothing happens for any other structure). */
   const openBarracksMenu = (id: string) => {
@@ -2980,9 +3011,13 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       const canvas = canvasRef.current;
       const locked = !!canvas && document.pointerLockElement === canvas;
       if (e.pointerType === 'mouse' || e.pointerType === 'pen' || locked) {
-        // THIRD PERSON, mouse: the camera turns just by moving the pointer; a click works as a tap
-        // there (picks up, sells, places) and fires toward it
+        // THIRD PERSON, mouse: the first click makes the game hold the mouse (it then turns the
+        // camera and never leaves the window); after that a click fires / taps at the crosshair
         setShowControlsHint(false);
+        if (!locked && tpsUseLock() && e.pointerType === 'mouse' && !barracksMenuRef.current && !sim.draggingItem) {
+          tpsLockMouse();
+          return;
+        }
       } else if (!sim.draggingItem && coords.sx >= LOGICAL_WIDTH * 0.4) {
         // THIRD PERSON, touch: a finger on the right turns the camera (a still tap taps there)
         sim.tpDrag = {
@@ -3461,6 +3496,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
             x2: ex + (spread ? (Math.random() - 0.5) * 30 : 0),
             y2: ey + (spread ? (Math.random() - 0.5) * 20 : 0),
             z2: ez + (spread ? (Math.random() - 0.5) * 16 : 0),
+            hero: true,
           };
         }
       };
@@ -4082,6 +4118,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         door: sim.doorOpenTimer,
         ramming: false,
         billFiring: sim.billFiringVisual,
+        billAim: sim.billAimAt,
         spiked: !!liveProgress.spikedBumper,
         welded: !!liveProgress.weldedArmor,
       };
@@ -4159,6 +4196,27 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         const dist = Math.hypot(sightOn.x - h.x, (sightOn.y - h.y) * DEPTH_W);
         return clampN(Math.atan2(HERO_MUZZLE_Z - tz, Math.max(20, dist)), -1.2, 1.2);
       };
+      /** The hero's gun as the camera sees it aimed at its sight (angle in the sprite's frame, length shown). */
+      const heroGunScreen = (h: InternalUnit) => {
+        let ax = cam.fx;
+        let az = cam.fz;
+        let ah = 0;
+        if (sightOn) {
+          const bp = bodyPt(sightOn, h.x, h.y);
+          ax = bp.x - h.x;
+          az = (bp.y - h.y) * DEPTH_W;
+          ah = (sightOn.isFlying ? FLYER_HOVER_Z * 0.7 : 0) + (sightOn.vehicle ? 38 : 15) - HERO_MUZZLE_Z;
+        }
+        const al = Math.hypot(ax, az, ah) || 1;
+        const L = 30;
+        const g = tpsProject(cam, h.x, h.y, 0);
+        const p1 = tpsProject(cam, h.x, h.y, HERO_MUZZLE_Z);
+        const p2 = tpsProject(cam, h.x + (ax / al) * L, h.y + ((az / al) * L) / DEPTH_W, HERO_MUZZLE_Z + (ah / al) * L);
+        if (!g || !p1 || !p2) return undefined;
+        const vx = ((p2.sx - p1.sx) / g.s) * h.facing;
+        const vy = (p2.sy - p1.sy) / g.s;
+        return { ang: Math.atan2(vy, vx), len: clampN(Math.hypot(vx, vy) / L, 0.34, 1) };
+      };
       for (const u of sim.units) {
         const drawU = () =>
           billboard(u.x, u.y, () => {
@@ -4175,8 +4233,10 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
             if (u.isHero) {
               u.heroAim = heroPitch(u);
               u.noMarker = true;
+              u.gunScreen = heroGunScreen(u);
             }
             renderUnitSprite(ctx, u, sim.time);
+            u.gunScreen = undefined;
             u.facing = f0;
             u.heroAim = a0;
             u.view = undefined;
@@ -4252,7 +4312,13 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       // Bullet tracers and Tesla arcs (from about chest height)
       const TH = 15;
       for (const t of sim.tracers) {
-        const a = t.tp ? tpsProject(cam, t.tp.x1, t.tp.y1, t.tp.z1) : tpsProject(cam, t.x1, t.y1 + TH, TH);
+        // (the hero's shots stay joined to the tip of the gun as it is drawn this frame)
+        const live = t.tp?.hero && sim.tpMuzzle && sim.tpMuzzle.t === sim.time ? sim.tpMuzzle : null;
+        const a = live
+          ? { sx: live.sx, sy: live.sy, s: tpsProject(cam, t.tp!.x1, t.tp!.y1, t.tp!.z1)?.s ?? 1 }
+          : t.tp
+          ? tpsProject(cam, t.tp.x1, t.tp.y1, t.tp.z1)
+          : tpsProject(cam, t.x1, t.y1 + TH, TH);
         const b = t.tp ? tpsProject(cam, t.tp.x2, t.tp.y2, t.tp.z2) : tpsProject(cam, t.x2, t.y2 + TH, TH);
         if (!a || !b) continue;
         const w = Math.max(0.8, t.width * Math.min(2.2, (a.s + b.s) / 2));
@@ -4435,6 +4501,20 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         ctx.lineTo(TPS_CROSS.x, TPS_CROSS.y + 7);
         ctx.stroke();
         ctx.restore();
+      } else if (tpsUseLock() && SHOW_KEYS && !barracksMenuRef.current && !sim.draggingItem) {
+        // The mouse is free (before the first click, or after Esc): a click gives it to the game
+        ctx.save();
+        ctx.font = '800 9px "Chakra Petch", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        const msg = 'Haz clic para mirar con el ratón (Esc lo suelta)';
+        const w = ctx.measureText(msg).width + 14;
+        const y = LOGICAL_HEIGHT * 0.2;
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.62)';
+        ctx.fillRect(W / 2 - w / 2, y - 7.5, w, 15);
+        ctx.fillStyle = '#e0f2fe';
+        ctx.fillText(msg, W / 2, y);
+        ctx.restore();
       }
     };
 
@@ -4504,7 +4584,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
             sim.tpElev = clampN(sim.tpElev - tilt * TPS.keyElev * rawDt, TPS.elevMin, TPS.elevMax);
             // The mouse resting near the left / right edge keeps the camera turning that way
             const mp = sim.tpPointer;
-            if (mp && !sim.draggingItem && !barracksMenuRef.current) {
+            if (!tpsUseLock() && mp && !sim.draggingItem && !barracksMenuRef.current) {
               const fx = mp.sx / LOGICAL_WIDTH;
               const edge =
                 fx < TPS.edge ? -(1 - fx / TPS.edge) : fx > 1 - TPS.edge ? (fx - (1 - TPS.edge)) / TPS.edge : 0;
@@ -4915,6 +4995,19 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
           }
 
           // Sheriff Bill Roof Rifle Defense + Tracers & Roof Brass Ejection
+          /** THIRD PERSON: Bill's rifle turns to his target and the shot leaves from its tip. */
+          const billShotTps = (target: InternalUnit) => {
+            sim.billAimAt = { x: target.x, y: target.y };
+            if (!thirdPerson) return;
+            const tr = sim.tracers[sim.tracers.length - 1];
+            if (!tr) return;
+            const m = tpsBillMuzzle(
+              { kind: 'convoy', cx: BUS_CX, cy: BUS_CY, dir: 1, hp: 1, maxHp: 1, time: 0, flash: false, door: 0, ramming: false, billFiring: 0, billAim: sim.billAimAt, spiked: false, welded: false },
+              DEPTH_W
+            );
+            const bp = bodyPt(target, m.x, m.y);
+            tr.tp = { x1: m.x, y1: m.y, z1: m.h, x2: bp.x, y2: bp.y, z2: (target.isFlying ? FLYER_HOVER_Z * 0.7 : 0) + (target.vehicle ? 38 : 15) };
+          };
           const liveBillBonus = liveBridgeRef.current.progress.billDamageBonus;
           const billMastery = sim.commanderLevel >= MASTERY_LEVEL ? 1.1 : 1.0;
           if (sim.billBarrageActiveTimer > 0) {
@@ -4946,6 +5039,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                   target.x >= sim.busX + 104 ? 1 : -1,
                   'rifle'
                 );
+                billShotTps(target);
                 spawnBloodParticles(target.x, target.y, 12, 6);
                 addFloatingText(`${dmg}`, target.x, target.y, 20, '#fde047', true, 'WACK!');
               }
@@ -4986,6 +5080,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                   closeZombie.x >= sim.busX + 104 ? 1 : -1,
                   'rifle'
                 );
+                billShotTps(closeZombie);
                 spawnBloodParticles(closeZombie.x, closeZombie.y, 12, 8);
                 addFloatingText(`${dmg}`, closeZombie.x, closeZombie.y, 20, '#fde047');
               } else {
@@ -7553,9 +7648,9 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         style={{ touchAction: 'none' }}
         className={`absolute inset-0 w-full h-full object-cover hd-canvas ${
           thirdPerson
-            ? barracksMenu
-              ? 'cursor-default'
-              : 'cursor-none'
+            ? tpLocked && !barracksMenu
+              ? 'cursor-none'
+              : 'cursor-default'
             : draggingItem || placingUnit
             ? 'cursor-crosshair'
             : 'cursor-pointer'
@@ -8105,7 +8200,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
           <div className="px-3 py-1.5 rounded-lg bg-black/75 border border-sky-400/70 text-[10px] font-bold text-sky-100 text-center leading-tight">
             🎥 <strong>Tercera persona</strong> · la mira sigue sola al enemigo más cercano a la vista
             <br />
-            ⌨️ WASD moverse (W + A/D en diagonal) · 🖱️ mueve el ratón para mirar (en los bordes sigue girando) · clic o J/K: disparar · F: colocar / elegir tropa del barracón
+            ⌨️ WASD moverse (W + A/D en diagonal) · 🖱️ haz clic y mueve el ratón para mirar (Esc lo suelta) · clic o J/K: disparar · F: colocar / elegir tropa del barracón
             <br />
             🧱 Estructuras: salen delante del héroe · F / Enter (o su carta otra vez) para colocarlas
             <br />

@@ -69,6 +69,11 @@ export interface RenderUnit {
   noMarker?: boolean;
   /** Hero: where the tip of its gun was drawn last (canvas pixels), so shots leave from it. */
   muzzleOut?: { x: number; y: number } | null;
+  /**
+   * THIRD PERSON hero: its gun as the camera sees it — the angle on screen in the sprite's own
+   * frame (0 = straight ahead, negative = up) and how much of its length shows (1 = all of it).
+   */
+  gunScreen?: { ang: number; len: number };
   /** Infested Bus: seconds left with its door open (letting infected out). */
   doorTimer?: number;
   id: string;
@@ -171,7 +176,7 @@ export interface RenderTracer {
   maxLife: number;
   isSniper?: boolean;
   /** THIRD PERSON: the tracer's ends in 3D (ground x, ground y, height), drawn instead of x1..y2. */
-  tp?: { x1: number; y1: number; z1: number; x2: number; y2: number; z2: number };
+  tp?: { x1: number; y1: number; z1: number; x2: number; y2: number; z2: number; hero?: boolean };
 }
 
 export interface RenderShell {
@@ -1824,8 +1829,12 @@ function renderFacingHumanoid(ctx: CanvasRenderingContext2D, unit: RenderUnit, a
       if (melee) {
         weapon(shX - 0.5, shY + 6, swing, 0.85);
       } else {
-        // gun raised forward: seen from behind it points up past the right shoulder
-        const tip = weapon(shX - 0.8, shY + 1.5, reloading ? -0.7 : -1.32, 0.6);
+        // gun raised forward: seen from behind it points up past the right shoulder (the hero's:
+        // the way the camera really sees it)
+        const gs = unit.isHero && !reloading ? unit.gunScreen : undefined;
+        const tip = gs
+          ? weapon(shX - 0.8, shY + 3.5, gs.ang, gs.len)
+          : weapon(shX - 0.8, shY + 1.5, reloading ? -0.7 : -1.32, 0.6);
         if (unit.isHero) markMuzzle(ctx, unit, tip.x, tip.y);
         if (attacking && p < 0.4) drawMuzzleBurst(ctx, tip.x, tip.y - 1, 2.6);
         if (unit.subType === 'flamethrower' && attacking) flame(tip.x, tip.y - 2, false);
@@ -1896,7 +1905,8 @@ function renderFacingHumanoid(ctx: CanvasRenderingContext2D, unit: RenderUnit, a
       void tipAt;
     } else {
       // gun aimed at the camera: short, muzzle toward us, both hands on it
-      const tip = weapon(1.2, shY + 6.5, reloading ? 1.35 : 1.05, 0.42);
+      const gs = unit.isHero && !reloading ? unit.gunScreen : undefined;
+      const tip = gs ? weapon(1.2, shY + 6.5, gs.ang, gs.len) : weapon(1.2, shY + 6.5, reloading ? 1.35 : 1.05, 0.42);
       if (unit.isHero) markMuzzle(ctx, unit, tip.x, tip.y);
       arm(shX, shY, 0.62, 5.6);
       arm(-shX, shY, -0.75, 6.4);
@@ -2136,7 +2146,10 @@ export function renderUnitSprite(
     } else {
     const back34 = unit.view === 'back34';
     const backParts = back34 ? getBackParts(atlas, backHairColor(unit.subType, !isSurvivor, atlas.skinColor)) : null;
-    armAngle += aimPitch; // hero aims up / down
+    // THIRD PERSON hero: the gun points on screen the way the camera sees it aimed (foreshortened)
+    const gunScr = unit.isHero && isRanged && unit.state !== 'reload' ? unit.gunScreen : undefined;
+    if (gunScr) armAngle = gunScr.ang - torsoLean + (unit.state === 'attack' ? -0.12 * (1 - unit.attackProgress) : 0);
+    else armAngle += aimPitch; // hero aims up / down
     const legW = 4.2 * atlas.widthFactor;
 
     // 1. Back Leg & Boot
@@ -2206,6 +2219,7 @@ export function renderUnitSprite(
       ctx.save();
       ctx.translate(1.5 + recoilX, -3.5);
       ctx.rotate(armAngle);
+      if (gunScr) ctx.scale(gunScr.len, 1);
 
       if (isSurvivor) {
         // Sniper Precision Laser Sight during Windup
