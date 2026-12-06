@@ -974,6 +974,23 @@ export const RoadMapHub: React.FC<RoadMapHubProps> = ({
                       </span>
                     );
                   })()}
+                  {(() => {
+                    // THIRD PERSON versions already beaten on this mission
+                    const tn = progress.siegeBest?.[siegeKey('t', node.id)] || 0;
+                    const tu = progress.siegeBest?.[siegeKey('tu', node.id)] || 0;
+                    if (tn <= 0 && tu <= 0) return null;
+                    return (
+                      <span
+                        className={`absolute -bottom-2 -right-2.5 px-0.5 rounded border text-[8px] font-extrabold text-white shadow leading-tight ${
+                          tu > 0 ? 'bg-fuchsia-700 border-fuchsia-300' : 'bg-teal-700 border-teal-300'
+                        }`}
+                        title={`3ª persona superada${tn > 0 ? `: ${tn}★` : ''}${tu > 0 ? ` · ULTRA 3ª persona: ${tu}★` : ''}`}
+                      >
+                        🎥{tn > 0 ? tn : ''}
+                        {tu > 0 ? `☠️${tu}` : ''}
+                      </span>
+                    );
+                  })()}
                 </div>
                 <span
                   className={`mt-0.5 px-1.5 py-0.5 rounded text-[9px] font-bold whitespace-nowrap border ${
@@ -1334,16 +1351,19 @@ export const RoadMapHub: React.FC<RoadMapHubProps> = ({
           >
             <Play className="w-4 h-4 fill-zinc-950" />
             <span>¡ASALTAR! (-{selectedMission.fuelCost} ⛽)</span>
-            {siegeLayout && (progress.siegeBest?.[siegeKey('n', selectedMission.id)] || 0) > 0 && (
-              <span className="text-[10px] tracking-normal" title="Mejor resultado en Asedio 360°">
-                {'★'.repeat(progress.siegeBest?.[siegeKey('n', selectedMission.id)] || 0)}
+            {siegeLayout && (progress.siegeBest?.[siegeKey(tpsLayout ? 't' : 'n', selectedMission.id)] || 0) > 0 && (
+              <span
+                className="text-[10px] tracking-normal"
+                title={tpsLayout ? 'Mejor resultado en 3ª persona' : 'Mejor resultado en Asedio 360°'}
+              >
+                {'★'.repeat(progress.siegeBest?.[siegeKey(tpsLayout ? 't' : 'n', selectedMission.id)] || 0)}
               </span>
             )}
           </button>
           {(() => {
             const ultraUnlocked = (progress.missionStars[selectedMission.id] || 0) > 0;
             const ultraBest = siegeLayout
-              ? progress.siegeBest?.[siegeKey('u', selectedMission.id)] || 0
+              ? progress.siegeBest?.[siegeKey(tpsLayout ? 'tu' : 'u', selectedMission.id)] || 0
               : progress.ultraStars?.[selectedMission.id] || 0;
             return (
               <button
@@ -1374,7 +1394,7 @@ export const RoadMapHub: React.FC<RoadMapHubProps> = ({
         {/* FORTRESS: endless hordes on this same mission until the player leaves */}
         {(() => {
           const fortressBest = siegeLayout
-            ? progress.siegeBest?.[siegeKey('f', selectedMission.id)] || 0
+            ? progress.siegeBest?.[siegeKey(tpsLayout ? 'tf' : 'f', selectedMission.id)] || 0
             : progress.fortressBest?.[selectedMission.id] || 0;
           return (
             <button

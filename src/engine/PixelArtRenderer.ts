@@ -74,6 +74,8 @@ export interface RenderUnit {
    * frame (0 = straight ahead, negative = up) and how much of its length shows (1 = all of it).
    */
   gunScreen?: { ang: number; len: number };
+  /** THIRD PERSON hero drawn as a 3D model: only its health bar, reload bar and quotes from here. */
+  bodyless?: boolean;
   /** Infested Bus: seconds left with its door open (letting infected out). */
   doorTimer?: number;
   id: string;
@@ -1744,6 +1746,7 @@ interface FacingRig {
 
 /** Notes on the unit where (x, y) of the current drawing frame lands on the canvas (its gun tip). */
 function markMuzzle(ctx: CanvasRenderingContext2D, unit: RenderUnit, x: number, y: number) {
+  if (unit.bodyless) return;
   const p = ctx.getTransform().transformPoint(new DOMPoint(x, y));
   unit.muzzleOut = { x: p.x, y: p.y };
 }
@@ -1982,7 +1985,7 @@ export function renderUnitSprite(
 
   // Ground Shadow
   const shadowScale = Math.max(0.45, 1 - z / 90) * atlas.widthFactor;
-  drawSoftShadow(ctx, x, y + 1, 9.5 * shadowScale, 3.4 * shadowScale, 0.38);
+  if (!unit.bodyless) drawSoftShadow(ctx, x, y + 1, 9.5 * shadowScale, 3.4 * shadowScale, 0.38);
 
   // Live Commander Level-Up Golden Morale Glow!
   if ((unit.levelUpGlowTimer ?? 0) > 0 && unit.state !== 'corpse' && unit.state !== 'dying') {
@@ -2033,6 +2036,7 @@ export function renderUnitSprite(
 
   ctx.save();
   ctx.translate(x, y - z);
+  if (unit.bodyless && !isDying) ctx.scale(0, 0); // (the body is drawn elsewhere, in 3D)
   if (isDying) {
     ctx.globalAlpha = Math.max(0.12, 1 - deathT * 0.88);
     const fallDir = -unit.facing;

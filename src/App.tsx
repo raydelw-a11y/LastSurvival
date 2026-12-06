@@ -23,7 +23,7 @@ import { ContinuePrompt } from './components/ContinuePrompt';
 import { useCloudSync } from './sync/useCloudSync';
 import { Smartphone } from 'lucide-react';
 
-const FALLBACK_TIMESTAMP = '1:21 AM - 12/06/2026';
+const FALLBACK_TIMESTAMP = '1:39 AM - 12/06/2026';
 export const BUILD_TS =
   typeof __BUILD_TIMESTAMP__ !== 'undefined' ? __BUILD_TIMESTAMP__ : FALLBACK_TIMESTAMP;
 const CURRENT_BUILD_ID = typeof __BUILD_ID__ !== 'undefined' ? __BUILD_ID__ : '';
@@ -243,6 +243,7 @@ export function App() {
   // It combines with normal, ULTRA and FORTRESS and keeps its own records.
   const [activeSiege, setActiveSiege] = useState<boolean>(false);
   const [activeThirdPerson, setActiveThirdPerson] = useState<boolean>(false);
+  const activeThirdPersonRef = useRef(false);
   const activeSiegeRef = useRef(false);
   // After a silent auto-update reload from the map, don't nag with the continue prompt again.
   const [continueDismissed, setContinueDismissed] = useState<boolean>(() => {
@@ -454,6 +455,7 @@ export function App() {
     (mission: MissionNode, ultra = false, fortress = false, siege = false, thirdPerson = false) => {
     // Third person is played on the 360° map, with its rules and records
     if (thirdPerson) siege = true;
+    activeThirdPersonRef.current = thirdPerson;
     setActiveThirdPerson(thirdPerson);
     activeUltraRef.current = ultra && !fortress;
     setActiveUltra(ultra && !fortress);
@@ -486,7 +488,7 @@ export function App() {
       const mId = currentMission.id;
       if (activeSiegeRef.current) {
         // FORTRESS with the bus in the middle: its own horde record
-        const key = siegeKey('f', mId);
+        const key = siegeKey(activeThirdPersonRef.current ? 'tf' : 'f', mId);
         setProgress((prev) => ({
           ...prev,
           coins: prev.coins + Math.max(0, Math.round(coinsEarned)),
@@ -520,7 +522,9 @@ export function App() {
 
         if (activeSiegeRef.current) {
           // SIEGE win (normal or ULTRA): its own best-star record; the campaign path is untouched
-          const key = siegeKey(activeUltraRef.current ? 'u' : 'n', mId);
+          // (THIRD PERSON keeps its own records, shown apart on the map)
+          const tp = activeThirdPersonRef.current;
+          const key = siegeKey(activeUltraRef.current ? (tp ? 'tu' : 'u') : tp ? 't' : 'n', mId);
           setProgress((prev) => ({
             ...prev,
             coins: prev.coins + coinsEarned,

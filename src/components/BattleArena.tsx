@@ -76,6 +76,7 @@ import {
 } from '../engine/PixelArtRenderer';
 import { FieldGeom, getBakedBiomeCanvas, NORMAL_FIELD, SIEGE_FIELD } from '../engine/hdEnvironment';
 import { drawTpsBus, drawTpsBusBar, TPS_BUS, TpsBusState, tpsBillMuzzle } from '../engine/tpsBus';
+import { drawTpsHero } from '../engine/tpsHero';
 import {
   drawTpsSky,
   makeTpsCam,
@@ -4217,8 +4218,60 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         const vy = (p2.sy - p1.sy) / g.s;
         return { ang: Math.atan2(vy, vx), len: clampN(Math.hypot(vx, vy) / L, 0.34, 1) };
       };
+      /** Line of fire of the hero (ground metric x, z and height; unit vector). */
+      const heroAimVec = (h: InternalUnit) => {
+        let ax = cam.fx;
+        let az = cam.fz;
+        let ah = 0;
+        if (sightOn) {
+          const bp = bodyPt(sightOn, h.x, h.y);
+          ax = bp.x - h.x;
+          az = (bp.y - h.y) * DEPTH_W;
+          ah = (sightOn.isFlying ? FLYER_HOVER_Z * 0.7 : 0) + (sightOn.vehicle ? 38 : 15) - HERO_MUZZLE_Z;
+        }
+        const al = Math.hypot(ax, az, ah) || 1;
+        return { x: ax / al, z: az / al, h: ah / al };
+      };
+      const heroMuzzle = { w: null as { x: number; y: number; h: number } | null };
       for (const u of sim.units) {
-        const drawU = () =>
+        const hero3d = u.isHero && u.state !== 'dying' && u.state !== 'corpse' && !u.isGhost;
+        const drawU = hero3d
+          ? () => {
+              // THE HERO: a 3D figure holding its weapon along the real line of fire
+              const v = unitView(u);
+              const hd = heads.get(u.id);
+              const aim = heroAimVec(u);
+              const r = drawTpsHero(ctx, cam, DEPTH_W, {
+                x: u.x,
+                y: u.y,
+                z: u.z,
+                hx: hd ? hd.hx : cam.fx,
+                hz: hd ? hd.hz : cam.fz,
+                ax: aim.x,
+                az: aim.z,
+                ah: aim.h,
+                outfit: u.heroOutfit ?? 'commander',
+                weapon: sim.heroWeapon,
+                state: u.state,
+                attackProgress: u.attackProgress,
+                moving: u.state === 'march' || !!u.moving,
+                animTime: u.animTime,
+                time: sim.time,
+                flash: u.whiteFlashTimer > 0,
+              });
+              heroMuzzle.w = r.muzzle;
+              // (its health bar, reload bar and quotes as usual)
+              billboard(u.x, u.y, () => {
+                const f0 = u.facing;
+                u.facing = v.facing;
+                u.bodyless = true;
+                u.noMarker = true;
+                renderUnitSprite(ctx, u, sim.time);
+                u.bodyless = false;
+                u.facing = f0;
+              });
+            }
+          : () =>
           billboard(u.x, u.y, () => {
             const f0 = u.facing;
             const a0 = u.heroAim;
@@ -4301,7 +4354,10 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       for (const it of items) it.draw();
       for (const bb of busBars) drawTpsBusBar(ctx, bb.at, bb.st);
       // The hero's gun tip on screen, turned back into a point in the world (shots leave from it)
-      if (heroU && heroU.muzzleOut) {
+      if (heroMuzzle.w) {
+        const hp = tpsProject(cam, heroMuzzle.w.x, heroMuzzle.w.y, heroMuzzle.w.h);
+        sim.tpMuzzle = hp ? { sx: hp.sx, sy: hp.sy, zc: hp.z, t: sim.time } : null;
+      } else if (heroU && heroU.muzzleOut) {
         const m = ctx.getTransform().invertSelf().transformPoint(new DOMPoint(heroU.muzzleOut.x, heroU.muzzleOut.y));
         const hp = tpsProject(cam, heroU.x, heroU.y, HERO_MUZZLE_Z);
         sim.tpMuzzle = hp ? { sx: m.x, sy: m.y, zc: hp.z, t: sim.time } : null;

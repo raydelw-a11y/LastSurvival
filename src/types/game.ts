@@ -334,7 +334,11 @@ export const SIEGE = {
   /** The bus can be bitten from all around at once, so it is plated a bit heavier. */
   busHpMultiplier: 1.4,
 } as const;
-export const siegeKey = (mode: 'n' | 'u' | 'f', missionId: number) => `${mode}${missionId}`;
+/**
+ * Key of a 360° record: 'n' normal, 'u' ULTRA, 'f' Fortress hordes — and the same in THIRD PERSON:
+ * 't' normal, 'tu' ULTRA, 'tf' Fortress.
+ */
+export const siegeKey = (mode: 'n' | 'u' | 'f' | 't' | 'tu' | 'tf', missionId: number) => `${mode}${missionId}`;
 
 /**
  * FORTRESS mode: the mission never ends. Hordes keep coming, each one bigger and tougher,
