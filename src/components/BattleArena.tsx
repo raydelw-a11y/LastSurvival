@@ -258,9 +258,14 @@ const TPS_CROSS = { x: 360, y: 168 };
 /** THIRD PERSON: how far in front of the hero an armed structure stands (a wall a bit further). */
 const TPS_PLACE = { ahead: 80, wall: 100 };
 /** THIRD PERSON: haze over the ground from / to this depth. */
-const TPS_FOG = { near: 520, far: 1500 };
+const TPS_FOG = { near: 900, far: 2400 };
+/**
+ * THIRD PERSON: the hero only shoots as far as one can see — guns otherwise reach across the
+ * whole map — and the automatic sight only picks infected that are on screen, this near.
+ */
+const TPS_VIEW = { range: 820, depth: 1150 };
 /** THIRD PERSON: the hero's automatic sight prefers what is within this angle of the view. */
-const TPS_AIM = { cone: 0.5, behind: 2.6, keepBonus: 0.8 };
+const TPS_AIM = { cone: 0.5, behind: 2.6, keepBonus: 0.8, ahead: 260 };
 /** SCREAMER: what her howl does to the infected within earshot (speed and bite cooldown). */
 const SCREAM = { speed: 1.4, bite: 0.75 };
 /** FORTRESS: the elite infected that take the place of the rank and file as the hordes go by. */
@@ -1012,10 +1017,21 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
      *  camera, and when the mouse was last let go (so that Esc does not also pause). */
     tpYaw: -Math.PI / 2,
     tpElev: TPS.elev as number,
+    tpHeroFacing: 1 as 1 | -1,
     tpFocusX: siege ? BUS_RECT.x1 + 24 : 0,
     tpFocusY: siege ? BUS_CY + 12 : 0,
     tpTargetId: null as string | null,
-    tpDrag: null as null | { pointerId: number; lx: number; ly: number; moved: number; at: number; sx: number; sy: number },
+    tpDrag: null as null | {
+      pointerId: number;
+      lx: number;
+      ly: number;
+      moved: number;
+      at: number;
+      sx: number;
+      sy: number;
+      /** The finger rested still long enough: it is holding the trigger (and still turns the camera). */
+      firing?: boolean;
+    },
     tpUnlockedAt: 0,
     /** THIRD PERSON: last screen point of a free mouse / finger over the battlefield. */
     tpPointer: null as null | { sx: number; sy: number },
@@ -2477,6 +2493,12 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     if (struct) {
       sim.sellTarget = { kind: struct.kind, id: struct.id, anchorId: struct.anchorId, timer: SELL_TAG.seconds };
       if (struct.kind === 'unit') openBarracksMenu(struct.id);
+      return;
+    }
+    // Anywhere else: one shot at what the sight is on
+    if (heroAlive()) {
+      heroFirePress(-77, sim.mouseLogical.x, sim.mouseLogical.y);
+      sim.heroFirePointers.delete(-77);
     }
   };
 
@@ -2680,7 +2702,8 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       return;
     }
     if (sim.heroFirePointers.has(e.pointerId)) {
-      sim.heroAimPoint = { x: coords.x, y: coords.y }; // dragging the fire finger re-aims
+      // dragging the fire finger re-aims (THIRD PERSON: the sight aims by itself)
+      if (!thirdPerson) sim.heroAimPoint = { x: coords.x, y: coords.y };
       return;
     }
     sim.mouseLogical = { x: coords.x, y: coords.y, insideRoad: coords.insideRoad };
@@ -2696,10 +2719,12 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     const sim = simRef.current;
     if (sim.minimapPointer === e.pointerId) sim.minimapPointer = null;
     if (sim.tpDrag && sim.tpDrag.pointerId === e.pointerId) {
-      // THIRD PERSON, touch: a finger that barely moved was a tap on the battlefield
+      // THIRD PERSON, touch: a finger that barely moved was a tap on the battlefield; one that
+      // was holding the trigger lets go of it
       const d = sim.tpDrag;
       sim.tpDrag = null;
-      if (e.type !== 'pointercancel' && d.moved < 10 && performance.now() - d.at < 350) tpsTapAt(d.sx, d.sy);
+      if (d.firing) sim.heroFirePointers.delete(d.pointerId);
+      else if (e.type !== 'pointercancel' && d.moved < 10 && performance.now() - d.at < 350) tpsTapAt(d.sx, d.sy);
       return;
     }
     if (sim.placePointer === e.pointerId) {
@@ -3207,6 +3232,8 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       const sim = simRef.current;
       const fx = Math.cos(sim.tpYaw);
       const fz = Math.sin(sim.tpYaw);
+      const cam = tpsCam();
+      range = Math.min(range, TPS_VIEW.range);
       let best: InternalUnit | null = null;
       let bestScore = Infinity;
       for (const z of sim.units) {
@@ -3217,6 +3244,11 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         const zp = bodyPt(z, u.x, u.y);
         const d = Math.hypot(zp.x - u.x, (zp.y - u.y) * 1.2);
         if (d > range) continue;
+        // Only what can be seen: on screen and not lost in the haze
+        const sp = tpsProject(cam, z.x, z.y, (z.isFlying ? FLYER_HOVER_Z : 0) + (z.vehicle ? 38 : 18));
+        if (!sp || sp.z > TPS_VIEW.depth || sp.sx < -6 || sp.sx > LOGICAL_WIDTH + 6 || sp.sy < 8 || sp.sy > LOGICAL_HEIGHT) {
+          continue;
+        }
         const gx = zp.x - u.x;
         const gz = (zp.y - u.y) * DEPTH_W;
         const gl = Math.hypot(gx, gz);
@@ -3233,6 +3265,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
 
     const heroAim = (u: InternalUnit, range: number, allowFlyers: boolean) => {
       const sim = simRef.current;
+      if (thirdPerson) range = Math.min(range, TPS_VIEW.range);
       const gunYManual = u.y - HERO_MUZZLE_Z;
       const ap = sim.heroAimPoint;
       if (ap) {
@@ -3677,12 +3710,8 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       const ghosts: { x: number; y: number; draw: () => void }[] = [];
       if (sim.placingUnit) {
         const type = sim.placingUnit;
-        const faded = (draw: () => void) => () => {
-          ctx.save();
-          ctx.globalAlpha = 0.62;
-          draw();
-          ctx.restore();
-        };
+        // (drawn solid, as it will stand; the dashed marks on the ground say it is not built yet)
+        const faded = (draw: () => void) => draw;
         if (type === 'barricade') {
           const spot = placeWall(sim.mouseLogical.x, sim.mouseLogical.y, sim.wallTurn, sim.wallShownFlat);
           sim.wallShownFlat = spot.flat;
@@ -3785,13 +3814,38 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
           flip * (Math.abs(cam.fz) + Math.abs(cam.fx) * 0.74)
         )
       ));
+      // The hero's gun: left/right follows where its target is on screen; the tilt is the real one
+      // (target height against the gun's, over the distance), so a target straight ahead is shot
+      // level instead of the side-view sprite pointing at the sky. No target: level, facing the way it last did.
+      const heroPose = (h: InternalUnit) => {
+        const muzzle = tpsProject(cam, h.x, h.y, HERO_MUZZLE_Z);
+        if (!muzzle) return null;
+        const t = sim.tpTargetId ? sim.units.find((z) => z.id === sim.tpTargetId && z.hp > 0) : null;
+        let pitch = 0;
+        if (t) {
+          const tz = (t.isFlying ? FLYER_HOVER_Z * 0.7 : 0) + (t.vehicle ? 38 : 15);
+          const dist = Math.hypot(t.x - h.x, (t.y - h.y) * DEPTH_W);
+          pitch = clampN(Math.atan2(HERO_MUZZLE_Z - tz, Math.max(20, dist)), -1.2, 1.2);
+          const to = tpsProject(cam, t.x, t.y, tz);
+          if (to && Math.abs(to.sx - muzzle.sx) > 10) sim.tpHeroFacing = to.sx > muzzle.sx ? 1 : -1;
+        }
+        return { facing: sim.tpHeroFacing, pitch };
+      };
       for (const u of sim.units) {
         const drawU = () =>
           billboard(u.x, u.y, () => {
             const f0 = u.facing;
-            u.facing = (f0 * flip) as 1 | -1;
+            const a0 = u.heroAim;
+            const pose = u.isHero ? heroPose(u) : null;
+            if (pose) {
+              u.facing = pose.facing;
+              u.heroAim = pose.pitch;
+            } else {
+              u.facing = (f0 * flip) as 1 | -1;
+            }
             renderUnitSprite(ctx, u, sim.time);
             u.facing = f0;
+            u.heroAim = a0;
           });
         add(u.x, u.y, u.vehicle ? seeThrough(u.x, u.y, drawU) : drawU);
       }
@@ -5334,6 +5388,12 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
 
             // HERO: does nothing on its own — moved by the joystick / WASD, attacks only on command
             if (u.isHero) {
+              // THIRD PERSON: a finger resting still on the right side holds the trigger
+              const tdrag = sim.tpDrag;
+              if (thirdPerson && tdrag && !tdrag.firing && tdrag.moved < 10 && performance.now() - tdrag.at >= 260) {
+                tdrag.firing = true;
+                heroFirePress(tdrag.pointerId, sim.mouseLogical.x, sim.mouseLogical.y);
+              }
               // SIEGE: a finger resting still on the joystick zone becomes a held shot
               const pend = sim.heroJoyPending;
               if (pend && performance.now() - pend.at >= JOY_PENDING.holdMs) {
@@ -5388,28 +5448,26 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
               if (sim.heroDryFireCd > 0) sim.heroDryFireCd -= dt;
               if (sim.heroAimTimer > 0) sim.heroAimTimer -= dt;
               else u.heroAim = (u.heroAim ?? 0) * Math.pow(0.02, dt); // gun eases back to level
-              // THIRD PERSON: the hero picks up what it walks over, aims by itself at the nearest
-              // infected (what is in view first) and fires whenever one is in range; an empty
-              // weapon reloads by itself
-              let autoFire = false;
+              // THIRD PERSON: the hero picks up what it walks over and its sight aims by itself at
+              // the nearest infected on screen (it fires when the player says so); an empty weapon
+              // reloads by itself
               if (thirdPerson) {
                 for (let i = sim.pickups.length - 1; i >= 0; i--) {
                   const pk = sim.pickups[i];
                   if (Math.hypot(pk.x - u.x, (pk.y - u.y) * DEPTH_W) <= 30) collectPickupIndex(i);
                 }
-                if (sim.heroFirePointers.size === 0) {
-                  const tgt = tpsAutoTarget(u, hw.category === 'melee' ? hw.range + 8 : hw.range, hw.category !== 'melee');
-                  sim.tpTargetId = tgt ? tgt.id : null;
-                  if (tgt) {
-                    const zx = tgt.vehicle ? clampN(u.x, tgt.x - INFESTED_BUS.hw, tgt.x + INFESTED_BUS.hw) : tgt.x;
-                    const zy = tgt.vehicle ? tgt.y - 38 : tgt.y - 15 - (tgt.isFlying ? FLYER_HOVER_Z * 0.7 : 0);
-                    sim.heroAimPoint = { x: zx, y: zy };
-                    autoFire = true;
-                  } else if (!sim.heroTapAttack) {
-                    sim.heroAimPoint = null;
-                  }
+                // (the sight follows by itself; the player pulls the trigger)
+                const tgt = tpsAutoTarget(u, hw.category === 'melee' ? hw.range + 8 : hw.range, hw.category !== 'melee');
+                sim.tpTargetId = tgt ? tgt.id : null;
+                if (tgt) {
+                  const zx = tgt.vehicle ? clampN(u.x, tgt.x - INFESTED_BUS.hw, tgt.x + INFESTED_BUS.hw) : tgt.x;
+                  const zy = tgt.vehicle ? tgt.y - 38 : tgt.y - 15 - (tgt.isFlying ? FLYER_HOVER_Z * 0.7 : 0);
+                  sim.heroAimPoint = { x: zx, y: zy };
                 } else {
-                  sim.tpTargetId = null;
+                  // Nothing in sight: straight ahead, the way the camera looks
+                  const ax = u.x + Math.cos(sim.tpYaw) * TPS_AIM.ahead;
+                  const ay = u.y + (Math.sin(sim.tpYaw) * TPS_AIM.ahead) / DEPTH_W;
+                  sim.heroAimPoint = { x: ax, y: ay - 15 };
                 }
                 if (hw.magSize > 0 && sim.heroAmmo[hw.id] <= 0 && sim.heroReload <= 0) requestHeroReload();
               }
@@ -5423,7 +5481,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                 if (!pressing) sim.heroFireLock = false; // released → next press can fire
                 else if (!(hw.reloadPerShell && sim.heroReload > 0)) heldFire = false;
               }
-              const wantsAttack = heldFire || sim.heroTapAttack || autoFire;
+              const wantsAttack = heldFire || sim.heroTapAttack;
 
               if (sim.heroReload > 0) {
                 // Shotgun can interrupt its shell-by-shell reload to fire what it has
@@ -7068,7 +7126,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         onWheel={handleCanvasWheel}
         style={{ touchAction: 'none' }}
         className={`absolute inset-0 w-full h-full object-cover hd-canvas ${
-          draggingItem || placingUnit || thirdPerson ? 'cursor-crosshair' : 'cursor-pointer'
+          thirdPerson ? 'cursor-none' : draggingItem || placingUnit ? 'cursor-crosshair' : 'cursor-pointer'
         }`}
       />
 
@@ -7606,13 +7664,13 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       {thirdPerson && showControlsHint && battleResult === 'none' && !paused && (
         <div className="absolute top-[26%] inset-x-0 z-20 flex justify-center pointer-events-none">
           <div className="px-3 py-1.5 rounded-lg bg-black/75 border border-sky-400/70 text-[10px] font-bold text-sky-100 text-center leading-tight">
-            🎥 <strong>Tercera persona</strong> · mira y disparo automáticos
+            🎥 <strong>Tercera persona</strong> · la mira sigue sola al enemigo más cercano a la vista
             <br />
-            ⌨️ WASD moverse (W + A/D en diagonal) · 🖱️ mueve el ratón para girar la cámara (en los bordes sigue girando) · clic: dispara ahí
+            ⌨️ WASD moverse (W + A/D en diagonal) · 🖱️ mueve el ratón para mirar (en los bordes sigue girando) · clic o J/K: disparar
             <br />
             🧱 Estructuras: salen delante del héroe · F / Enter (o su carta otra vez) para colocarlas
             <br />
-            📱 Izquierda: moverse · derecha: arrastra para girar la cámara
+            📱 Izquierda: moverse · derecha: arrastra para mirar, toca para disparar (mantén quieto: ráfaga)
           </div>
         </div>
       )}

@@ -12,8 +12,10 @@ export const TPS = {
   /** Distance from the hero to the camera, and how high the camera orbits (radians, default/min/max). */
   dist: 250,
   elev: 0.3,
-  elevMin: 0.1,
-  elevMax: 0.95,
+  /** Below orbitMin the camera stays low behind the hero and tilts up instead (down to looking at the sky). */
+  elevMin: -0.95,
+  elevMax: 1.45,
+  orbitMin: 0.06,
   /** The camera looks at a point this far ahead of the hero, at this height. */
   lookAhead: 150,
   lookH: 32,
@@ -82,9 +84,13 @@ export function makeTpsCam(
 ): TpsCam {
   const fx = Math.cos(yaw);
   const fz = Math.sin(yaw);
-  const horiz = TPS.dist * Math.cos(elev);
-  const h = TPS.lookH + TPS.dist * Math.sin(elev);
-  const pitch = Math.atan2(h - TPS.lookH, horiz + TPS.lookAhead);
+  // Orbit high to look down (almost straight down at the top); at the bottom of the orbit the
+  // camera stays just behind the hero and tilts up toward the sky instead
+  const orbit = Math.max(TPS.orbitMin, elev);
+  const tiltUp = Math.min(0, elev - TPS.orbitMin);
+  const horiz = TPS.dist * Math.cos(orbit);
+  const h = TPS.lookH + TPS.dist * Math.sin(orbit);
+  const pitch = Math.atan2(h - TPS.lookH, horiz + TPS.lookAhead * Math.max(0.12, Math.cos(orbit))) + tiltUp;
   return {
     x: tx - fx * horiz - fz * TPS.shoulder,
     z: ty * depthW - fz * horiz + fx * TPS.shoulder,
