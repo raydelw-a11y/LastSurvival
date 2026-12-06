@@ -1988,7 +1988,7 @@ export function renderUnitSprite(
         ctx.strokeStyle = `rgba(232, 121, 249, ${(0.65 * (1 - ph)).toFixed(3)})`;
         ctx.lineWidth = 1.4;
         ctx.beginPath();
-        ctx.arc(5, -10, 5 + ph * 15, -0.95, 0.95);
+        ctx.arc(5, -10, Math.max(1, 5 + ph * 15), -0.95, 0.95);
         ctx.stroke();
       }
     }

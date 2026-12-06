@@ -60,7 +60,14 @@ interface RoadMapHubProps {
   progress: PlayerProgress;
   selectedMissionId: number;
   onSelectMission: (id: number) => void;
-  onLaunchMission: (mission: MissionNode, ultra?: boolean, fortress?: boolean, siege?: boolean) => void;
+  onLaunchMission: (
+    mission: MissionNode,
+    ultra?: boolean,
+    fortress?: boolean,
+    siege?: boolean,
+    /** Third person: the 360° map seen from behind the hero (implies `siege`). */
+    thirdPerson?: boolean
+  ) => void;
   onUpgradeSurvivor: (type: SurvivorType, cost: number) => void;
   onUpgradeBusStat: (kind: 'hp' | 'bill' | 'bumper' | 'armor', cost: number) => void;
   onUpgradeSurvivorMax: (type: SurvivorType) => void;
@@ -146,23 +153,28 @@ export const RoadMapHub: React.FC<RoadMapHubProps> = ({
 }) => {
   const [modalTab, setModalTab] = useState<'none' | 'deck' | 'garage' | 'zombiepedia' | 'hero'>('none');
   const [zoomedOut, setZoomedOut] = useState<boolean>(false);
-  // Layout of the next battle: the usual highway, or the bus in the middle of a bigger map
-  // with the infected coming from every side (it applies to Asaltar, ULTRA and Fortress alike)
-  const [siegeLayout, setSiegeLayoutState] = useState<boolean>(() => {
+  // Layout of the next battle: the usual highway, the bus in the middle of a bigger map with the
+  // infected coming from every side, or that same 360° map seen in third person from behind the
+  // hero (it applies to Asaltar, ULTRA and Fortress alike)
+  const [layout, setLayoutState] = useState<'road' | 'siege' | 'tps'>(() => {
     try {
-      return localStorage.getItem(SIEGE_LAYOUT_KEY) === '1';
+      const v = localStorage.getItem(SIEGE_LAYOUT_KEY);
+      return v === '2' ? 'tps' : v === '1' ? 'siege' : 'road';
     } catch {
-      return false;
+      return 'road';
     }
   });
-  const setSiegeLayout = (on: boolean) => {
-    setSiegeLayoutState(on);
+  const setLayout = (next: 'road' | 'siege' | 'tps') => {
+    setLayoutState(next);
     try {
-      localStorage.setItem(SIEGE_LAYOUT_KEY, on ? '1' : '0');
+      localStorage.setItem(SIEGE_LAYOUT_KEY, next === 'tps' ? '2' : next === 'siege' ? '1' : '0');
     } catch {
       // Ignore
     }
   };
+  /** The battle is played on the 360° map (bus in the middle), from above or in third person. */
+  const siegeLayout = layout !== 'road';
+  const tpsLayout = layout === 'tps';
   const [weldBurstKey, setWeldBurstKey] = useState<number>(0);
   const [confirmReset, setConfirmReset] = useState<boolean>(false);
   const mapCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -716,7 +728,7 @@ export const RoadMapHub: React.FC<RoadMapHubProps> = ({
       const k = e.key.toLowerCase();
       keys.add(k);
       if (k === 'enter') {
-        onLaunchMission(selectedMission, false, false, siegeLayout);
+        onLaunchMission(selectedMission, false, false, siegeLayout, tpsLayout);
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
@@ -771,6 +783,7 @@ export const RoadMapHub: React.FC<RoadMapHubProps> = ({
     modalTab,
     hotkeysDisabled,
     siegeLayout,
+    tpsLayout,
     onCollectCache,
     onLaunchMission,
     onSelectMission,
@@ -1284,7 +1297,7 @@ export const RoadMapHub: React.FC<RoadMapHubProps> = ({
         <div className="flex items-stretch gap-0.5 mb-1.5 p-0.5 rounded-lg bg-black/60 border border-zinc-700 text-[9px] font-extrabold uppercase tracking-wide">
           <button
             type="button"
-            onClick={() => setSiegeLayout(false)}
+            onClick={() => setLayout('road')}
             title="Carretera: el bus a la izquierda y los infectados llegan por la derecha"
             className={`flex-1 py-1 rounded-md cursor-pointer ${
               !siegeLayout ? 'bg-zinc-200 text-zinc-950' : 'text-zinc-400 hover:text-zinc-100'
@@ -1294,19 +1307,29 @@ export const RoadMapHub: React.FC<RoadMapHubProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setSiegeLayout(true)}
+            onClick={() => setLayout('siege')}
             title={`Asedio 360°: el bus en el centro de un mapa más grande y los infectados llegan por todos lados (botín x${SIEGE.coinsMultiplier}). Vale para Asaltar, ULTRA y Fortress.`}
             className={`flex-1 py-1 rounded-md cursor-pointer ${
-              siegeLayout ? 'bg-amber-500 text-zinc-950' : 'text-zinc-400 hover:text-zinc-100'
+              layout === 'siege' ? 'bg-amber-500 text-zinc-950' : 'text-zinc-400 hover:text-zinc-100'
             }`}
           >
             🧭 Bus al centro · 360°
+          </button>
+          <button
+            type="button"
+            onClick={() => setLayout('tps')}
+            title={`Tercera persona: el mapa y las reglas del 360° vistos desde detrás del héroe. WASD para moverte, el ratón mueve la cámara y la mira es automática (botín x${SIEGE.coinsMultiplier}).`}
+            className={`flex-1 py-1 rounded-md cursor-pointer ${
+              tpsLayout ? 'bg-sky-400 text-zinc-950' : 'text-zinc-400 hover:text-zinc-100'
+            }`}
+          >
+            🎥 3ª persona
           </button>
         </div>
 
         <div className="flex gap-1.5">
           <button
-            onClick={() => onLaunchMission(selectedMission, false, false, siegeLayout)}
+            onClick={() => onLaunchMission(selectedMission, false, false, siegeLayout, tpsLayout)}
             className="flex-1 py-2 rounded-lg bg-gradient-to-b from-yellow-400 to-amber-500 hover:from-yellow-300 hover:to-amber-400 border-2 border-[#181410] text-zinc-950 font-extrabold text-xs uppercase tracking-wider shadow-md flex items-center justify-center gap-1.5 cursor-pointer"
           >
             <Play className="w-4 h-4 fill-zinc-950" />
@@ -1324,7 +1347,7 @@ export const RoadMapHub: React.FC<RoadMapHubProps> = ({
               : progress.ultraStars?.[selectedMission.id] || 0;
             return (
               <button
-                onClick={() => ultraUnlocked && onLaunchMission(selectedMission, true, false, siegeLayout)}
+                onClick={() => ultraUnlocked && onLaunchMission(selectedMission, true, false, siegeLayout, tpsLayout)}
                 disabled={!ultraUnlocked}
                 title={
                   ultraUnlocked
@@ -1355,7 +1378,7 @@ export const RoadMapHub: React.FC<RoadMapHubProps> = ({
             : progress.fortressBest?.[selectedMission.id] || 0;
           return (
             <button
-              onClick={() => onLaunchMission(selectedMission, false, true, siegeLayout)}
+              onClick={() => onLaunchMission(selectedMission, false, true, siegeLayout, tpsLayout)}
               title="MODO FORTRESS: hordas infinitas cada vez más fuertes. Resiste lo que puedas y sal cuando quieras para cobrar el botín."
               className="mt-1.5 w-full px-2.5 py-1.5 rounded-lg bg-gradient-to-b from-sky-700 to-slate-900 hover:from-sky-600 hover:to-slate-800 border-2 border-sky-300/80 text-white text-[10px] font-extrabold uppercase tracking-wide shadow-md flex items-center justify-between gap-2 cursor-pointer"
             >

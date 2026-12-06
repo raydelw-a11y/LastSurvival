@@ -74,7 +74,19 @@ import {
   RenderHeroShot,
   BARRICADE_FLAT_SPACING,
 } from '../engine/PixelArtRenderer';
-import { FieldGeom, NORMAL_FIELD, SIEGE_FIELD } from '../engine/hdEnvironment';
+import { FieldGeom, getBakedBiomeCanvas, NORMAL_FIELD, SIEGE_FIELD } from '../engine/hdEnvironment';
+import {
+  drawTpsSky,
+  makeTpsCam,
+  TPS,
+  TpsCam,
+  tpsDepth,
+  tpsFogColor,
+  TpsGround,
+  tpsHorizon,
+  tpsProject,
+  tpsScreenToGround,
+} from '../engine/thirdPerson';
 import { MuteButton } from './MuteButton';
 import { getHeroWeaponArt } from '../engine/hdAtlas';
 import { soundFX } from '../engine/SoundFX';
@@ -87,6 +99,8 @@ interface BattleArenaProps {
   fortress?: boolean;
   /** SIEGE layout: bus parked in the middle of a larger arena, infected from every side. */
   siege?: boolean;
+  /** Third person: the 360° battle seen from just behind the hero (needs `siege`). */
+  thirdPerson?: boolean;
   progress: PlayerProgress;
   isPortrait?: boolean;
   onVictory: (stars: number, coinsEarned: number, zombiesKilled: number) => void;
@@ -239,6 +253,14 @@ const WALL = {
  * tier it turns up (once per mission) and which FORTRESS hordes bring one, and its blast.
  */
 const INFESTED_BUS = { hw: 82, up: 78, down: 4, minTier: 5, fortressFrom: 3, fortressEvery: 3, blast: 120 };
+/** THIRD PERSON: the screen point the camera looks at, where the crosshair sits (logical px). */
+const TPS_CROSS = { x: 360, y: 168 };
+/** THIRD PERSON: how far in front of the hero an armed structure stands (a wall a bit further). */
+const TPS_PLACE = { ahead: 80, wall: 100 };
+/** THIRD PERSON: haze over the ground from / to this depth. */
+const TPS_FOG = { near: 520, far: 1500 };
+/** THIRD PERSON: the hero's automatic sight prefers what is within this angle of the view. */
+const TPS_AIM = { cone: 0.5, behind: 2.6, keepBonus: 0.8 };
 /** SCREAMER: what her howl does to the infected within earshot (speed and bite cooldown). */
 const SCREAM = { speed: 1.4, bite: 0.75 };
 /** FORTRESS: the elite infected that take the place of the rank and file as the hordes go by. */
@@ -420,6 +442,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
   ultra = false,
   fortress = false,
   siege = false,
+  thirdPerson = false,
   progress,
   isPortrait = false,
   onVictory,
@@ -429,6 +452,10 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const decalCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  /** Third person: the decals changed since they were last handed to the ground renderer. */
+  const decalDirtyRef = useRef(true);
+  /** Third person: WebGL renderer of the ground (created on the first frame). */
+  const tpsGroundRef = useRef<TpsGround | null>(null);
   const bannerTimeoutRef = useRef<number | null>(null);
 
   // ---------------------------------------------------------------------------------
@@ -441,7 +468,8 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
   const ROAD_Y_MIN = field.yMin;
   const ROAD_Y_MAX = field.yMax;
   // FORTRESS is a long defence built all around: the camera pulls back further to watch it
-  const ZOOM = field.zoom * (fortress ? FORTRESS.zoomOut : 1);
+  // (third person draws its own perspective view: no 2D zoom)
+  const ZOOM = thirdPerson ? 1 : field.zoom * (fortress ? FORTRESS.zoomOut : 1);
   /** World px that fit on screen at this zoom. */
   const VIEW_W = LOGICAL_WIDTH / ZOOM;
   const VIEW_H = LOGICAL_HEIGHT / ZOOM;
@@ -484,6 +512,31 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
   const gapToBus = (z: InternalUnit) => {
     const p = bodyPt(z, BUS_CX, BUS_CY);
     return busGap(p.x, p.y).d;
+  };
+  /** THIRD PERSON: the camera of this frame (it orbits the point that follows the hero). */
+  const tpsCam = (): TpsCam => {
+    const sim = simRef.current;
+    return makeTpsCam(sim.tpFocusX, sim.tpFocusY, sim.tpYaw, sim.tpElev, DEPTH_W, TPS_CROSS.x, TPS_CROSS.y);
+  };
+  /**
+   * THIRD PERSON: where an armed structure stands — just in front of the hero, the way the camera
+   * looks (it moves as the hero walks and the camera turns). Watchtowers come as a pair side by side.
+   */
+  const tpsPlaceSpots = (type: SurvivorType): { x: number; y: number }[] => {
+    const sim = simRef.current;
+    const hero = sim.units.find((h) => h.isHero && h.hp > 0);
+    const ox = hero ? hero.x : sim.tpFocusX;
+    const oy = hero ? hero.y : sim.tpFocusY;
+    const fx = Math.cos(sim.tpYaw);
+    const fz = Math.sin(sim.tpYaw);
+    const ahead = SURVIVOR_CONFIGS[type].isBarrier ? TPS_PLACE.wall : TPS_PLACE.ahead;
+    const cx = ox + fx * ahead;
+    const cy = oy + (fz * ahead) / DEPTH_W;
+    if (!SURVIVOR_CONFIGS[type].isTower) return [{ x: cx, y: cy }];
+    return [-TOWER_PAIR_OFFSET, TOWER_PAIR_OFFSET].map((off) => ({
+      x: cx - fz * off,
+      y: cy + (fx * off) / DEPTH_W,
+    }));
   };
   /** SIEGE: (x, y) moved to the nearest edge of the bus footprint if it is inside it. */
   const outOfBus = (x: number, y: number, margin = 0, marginY = margin) => {
@@ -622,6 +675,10 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       flat = turn === 'flat';
     } else if (line) {
       flat = line.flat;
+    } else if (thirdPerson) {
+      // THIRD PERSON: laid across the way the camera looks (it shields what is in front)
+      const yaw = simRef.current.tpYaw;
+      flat = Math.abs(Math.sin(yaw)) >= Math.abs(Math.cos(yaw));
     } else {
       const ex = Math.abs(cx - BUS_CX) - (BUS_RECT.x1 - BUS_RECT.x0) / 2;
       const ey = Math.abs(cy - BUS_CY) - (BUS_RECT.y1 - BUS_RECT.y0) / 2;
@@ -950,6 +1007,18 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     camX: siege ? clampCam(BUS_CX - VIEW_W / 2) : 0,
     camY: clampCamY((ROAD_Y_MIN + ROAD_Y_MAX) / 2 - CAM_FOCUS_Y),
     camManualTimer: 0,
+    /** THIRD PERSON: camera heading (0 = east, −π/2 = north), orbit height, the point it follows
+     *  (eases toward the hero), the zombie the hero's automatic sight is on, a finger turning the
+     *  camera, and when the mouse was last let go (so that Esc does not also pause). */
+    tpYaw: -Math.PI / 2,
+    tpElev: TPS.elev as number,
+    tpFocusX: siege ? BUS_RECT.x1 + 24 : 0,
+    tpFocusY: siege ? BUS_CY + 12 : 0,
+    tpTargetId: null as string | null,
+    tpDrag: null as null | { pointerId: number; lx: number; ly: number; moved: number; at: number; sx: number; sy: number },
+    tpUnlockedAt: 0,
+    /** THIRD PERSON: last screen point of a free mouse / finger over the battlefield. */
+    tpPointer: null as null | { sx: number; sy: number },
     minimapPointer: null as number | null,
     // HERO (fully manual): joystick, fire pointers, weapon state & projectiles
     heroJoy: { active: false, pointerId: -1, ox: 0, oy: 0, dx: 0, dy: 0 },
@@ -1060,6 +1129,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
 
   // Smooth HD organic blood & blast crater decal stamper (2x physical buffer)
   const stampBloodDecal = useCallback((x: number, y: number, radius = 8, color = '#991b1b') => {
+    decalDirtyRef.current = true;
     const dctx = decalCanvasRef.current?.getContext('2d');
     if (!dctx) return;
     const ry = Math.max(ROAD_Y_MIN - 4, Math.min(ROAD_Y_MAX + 6, y));
@@ -1079,6 +1149,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
   }, []);
 
   const stampShellDecal = useCallback((x: number, y: number, color: string, w: number, h: number) => {
+    decalDirtyRef.current = true;
     const dctx = decalCanvasRef.current?.getContext('2d');
     if (!dctx) return;
     const ry = Math.max(ROAD_Y_MIN - 2, Math.min(ROAD_Y_MAX + 4, y));
@@ -2017,6 +2088,30 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     setPlacingUnit(null);
   }, []);
 
+  /** THIRD PERSON: builds the armed structure where its outline stands, in front of the hero. */
+  const tpsConfirmPlacement = useCallback(() => {
+    const sim = simRef.current;
+    const type = sim.placingUnit;
+    if (!type || sim.phase !== 'combat' || pausedRef.current) return;
+    const spots = tpsPlaceSpots(type);
+    sim.placingUnit = null;
+    setPlacingUnit(null);
+    if (spots.length > 1) {
+      // WATCHTOWER: one card, two towers side by side
+      const built = sim.units.length;
+      deploySurvivor(type, false, spots[0].x, spots[0].y);
+      if (sim.units.length > built) {
+        // The twin is part of the same card: hand back what the first one just charged
+        sim.courage += SURVIVOR_CONFIGS[type].cost;
+        sim.unitCooldowns[type] = 0;
+        deploySurvivor(type, false, spots[1].x, spots[1].y);
+      }
+    } else {
+      deploySurvivor(type, false, spots[0].x, spots[0].y);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deploySurvivor]);
+
   /** SIEGE: turns the sandbag wall being placed (auto → sideways → in depth → auto). */
   const turnWall = useCallback(() => {
     const sim = simRef.current;
@@ -2031,7 +2126,9 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       const sim = simRef.current;
       if (sim.phase !== 'combat' || pausedRef.current) return;
       if (sim.placingUnit === type) {
-        cancelPlacement();
+        // (THIRD PERSON: the card pressed again builds it where its outline stands)
+        if (thirdPerson) tpsConfirmPlacement();
+        else cancelPlacement();
         return;
       }
       const cfg = SURVIVOR_CONFIGS[type];
@@ -2047,7 +2144,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       sim.wallShownFlat = undefined;
       setPlacingUnit(type);
     },
-    [cancelPlacement]
+    [cancelPlacement, tpsConfirmPlacement]
   );
 
   /** Deck card / hotkey action: placeable structures ask where to go, everyone else deploys at once. */
@@ -2082,6 +2179,37 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     sim.draggingItem = itemType;
   }, []);
 
+  // THIRD PERSON: menus and the end screen need the mouse back
+  useEffect(() => {
+    if (thirdPerson && (paused || battleResult !== 'none' || fortressExit)) {
+      if (document.pointerLockElement === canvasRef.current) document.exitPointerLock();
+    }
+  }, [thirdPerson, paused, battleResult, fortressExit]);
+
+  // THIRD PERSON: while the game holds the mouse, moving it turns and tilts the camera
+  useEffect(() => {
+    if (!thirdPerson) return;
+    const onMove = (e: MouseEvent) => {
+      if (document.pointerLockElement !== canvasRef.current) return;
+      const sim = simRef.current;
+      sim.tpYaw += e.movementX * TPS.yawPerPx;
+      sim.tpElev = clampN(sim.tpElev + e.movementY * TPS.elevPerPx, TPS.elevMin, TPS.elevMax);
+    };
+    const onLock = () => {
+      if (document.pointerLockElement !== canvasRef.current) simRef.current.tpUnlockedAt = performance.now();
+    };
+    document.addEventListener('mousemove', onMove);
+    document.addEventListener('pointerlockchange', onLock);
+    return () => {
+      document.removeEventListener('mousemove', onMove);
+      document.removeEventListener('pointerlockchange', onLock);
+      if (document.pointerLockElement === canvasRef.current) document.exitPointerLock();
+      tpsGroundRef.current?.dispose();
+      tpsGroundRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const key = e.key.toLowerCase();
@@ -2099,6 +2227,8 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
           : undefined;
       if (hotkeyUnit) {
         activateUnit(hotkeyUnit);
+      } else if (thirdPerson && (key === 'f' || key === 'enter') && simRef.current.placingUnit) {
+        tpsConfirmPlacement(); // F / Enter: build the structure in front of the hero
       } else if (key === 'v' && siege && simRef.current.placingUnit === 'barricade') {
         turnWall(); // V: turn the sandbag wall being placed
       } else if (key === 'z' || key === 'c' || key === 'g') {
@@ -2125,6 +2255,15 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         e.preventDefault();
         triggerFuryWhiskeyBuff();
       } else if (key === 'escape') {
+        // THIRD PERSON: Esc first lets go of the mouse (it does not pause as well)
+        if (
+          thirdPerson &&
+          (document.pointerLockElement === canvasRef.current ||
+            performance.now() - simRef.current.tpUnlockedAt < 300)
+        ) {
+          if (document.pointerLockElement) document.exitPointerLock();
+          return;
+        }
         if (simRef.current.placingUnit) {
           cancelPlacement();
         } else if (simRef.current.draggingItem) {
@@ -2159,6 +2298,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     resumeBattle,
     selectTacticalItem,
     triggerFuryWhiskeyBuff,
+    tpsConfirmPlacement,
   ]);
 
   const getLogicalCoords = (clientX: number, clientY: number) => {
@@ -2171,8 +2311,18 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     const offsetX = (rect.width - renderedW) / 2;
     const offsetY = (rect.height - renderedH) / 2;
 
-    const sx = (clientX - rect.left - offsetX) / scale;
-    const sy = (clientY - rect.top - offsetY) / scale;
+    let sx = (clientX - rect.left - offsetX) / scale;
+    let sy = (clientY - rect.top - offsetY) / scale;
+    if (thirdPerson) {
+      // THIRD PERSON: the ground point under the pointer (under the crosshair while the mouse
+      // steers the camera)
+      if (document.pointerLockElement === canvas) {
+        sx = TPS_CROSS.x;
+        sy = TPS_CROSS.y;
+      }
+      const g = tpsScreenToGround(tpsCam(), sx, sy);
+      return { x: g.x, y: g.y, insideRoad: true, sx, sy, scale };
+    }
     // Screen → world: the camera scrolls across the larger battlefield (both axes) at its zoom
     const x = sx / ZOOM + simRef.current.camX;
     const y = sy / ZOOM + simRef.current.camY;
@@ -2244,6 +2394,92 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
   const wallIdOf = (o: RenderObstacle) => o.groupId ?? o.id;
 
   /** Fixed structure under a world point (null if there is none). */
+  /** THIRD PERSON: is the screen point (sx, sy) on the world point (wx, wy) at height h? */
+  const tpsNear = (cam: TpsCam, wx: number, wy: number, h: number, r: number, sx: number, sy: number) => {
+    const p = tpsProject(cam, wx, wy, h);
+    return !!p && Math.hypot(p.sx - sx, p.sy - sy) <= Math.max(14, r * p.s);
+  };
+  /** THIRD PERSON: the fixed structure drawn under the screen point (sx, sy), nearest first. */
+  const findStructureAtScreen = (sx: number, sy: number): SellRef | null => {
+    const sim = simRef.current;
+    const cam = tpsCam();
+    let best: SellRef | null = null;
+    let bestZ = Infinity;
+    for (const u of sim.units) {
+      if (u.team !== 'survivor' || !u.isStationary || u.hp <= 0) continue;
+      if (u.state === 'dying' || u.state === 'corpse') continue;
+      const ucfg = SURVIVOR_CONFIGS[u.subType as SurvivorType];
+      const tall = ucfg?.isTower ? 50 : ucfg?.isBarracks ? 38 : 32;
+      const p = tpsProject(cam, u.x, u.y, 0);
+      if (!p) continue;
+      const hw = Math.max(10, (ucfg?.isBarracks ? 26 : 16) * p.s);
+      if (Math.abs(sx - p.sx) > hw || sy < p.sy - tall * p.s || sy > p.sy + Math.max(8, 8 * p.s)) continue;
+      if (p.z < bestZ) {
+        bestZ = p.z;
+        best = { kind: 'unit', id: u.id };
+      }
+    }
+    for (const o of sim.obstacles) {
+      if (o.type !== 'sandbags' || o.hp <= 0) continue;
+      const p = tpsProject(cam, o.x, o.y, 0);
+      if (!p) continue;
+      if (Math.abs(sx - p.sx) > Math.max(10, 18 * p.s) || sy < p.sy - 20 * p.s || sy > p.sy + Math.max(7, 7 * p.s)) continue;
+      if (p.z < bestZ) {
+        bestZ = p.z;
+        best = { kind: 'wall', id: wallIdOf(o), anchorId: o.id };
+      }
+    }
+    return best;
+  };
+  /** THIRD PERSON: picks up the energy orbs drawn under the screen point; true if any. */
+  const tpsCollectAt = (sx: number, sy: number) => {
+    const sim = simRef.current;
+    const cam = tpsCam();
+    let got = false;
+    for (let i = sim.pickups.length - 1; i >= 0; i--) {
+      const p = sim.pickups[i];
+      if (tpsNear(cam, p.x, p.y, p.z + 6, 24, sx, sy)) {
+        collectPickupIndex(i);
+        got = true;
+      }
+    }
+    return got;
+  };
+  /** THIRD PERSON: where the sell tag of the selected structure is drawn on screen. */
+  const tpsSellTagAt = () => {
+    const tag = getSellTag();
+    if (!tag) return null;
+    const p = tpsProject(tpsCam(), tag.ax, tag.ay, Math.max(20, tag.ay - tag.y));
+    return p ? { tag, sx: p.sx, sy: p.sy } : null;
+  };
+  /** THIRD PERSON: a tap that turned no camera — picks up, detonates, sells or selects there. */
+  const tpsTapAt = (sx: number, sy: number) => {
+    const sim = simRef.current;
+    if (tpsCollectAt(sx, sy)) return;
+    const cam = tpsCam();
+    const rbIdx = sim.obstacles.findIndex((o) => o.type === 'red_barrel' && tpsNear(cam, o.x, o.y, 10, 20, sx, sy));
+    if (rbIdx !== -1) {
+      const rb = sim.obstacles[rbIdx];
+      sim.obstacles.splice(rbIdx, 1);
+      triggerExplosion(rb.x, rb.y, 54, 18, true, 78);
+      return;
+    }
+    if (sim.sellTarget) {
+      const at = tpsSellTagAt();
+      if (at && Math.abs(sx - at.sx) <= SELL_TAG.hitW && Math.abs(sy - at.sy) <= SELL_TAG.hitH) {
+        sellSelectedStructure();
+        return;
+      }
+      sim.sellTarget = null;
+    }
+    closeBarracksMenu();
+    const struct = sim.phase === 'combat' ? findStructureAtScreen(sx, sy) : null;
+    if (struct) {
+      sim.sellTarget = { kind: struct.kind, id: struct.id, anchorId: struct.anchorId, timer: SELL_TAG.seconds };
+      if (struct.kind === 'unit') openBarracksMenu(struct.id);
+    }
+  };
+
   const findStructureAt = (wx: number, wy: number): SellRef | null => {
     const sim = simRef.current;
     let best: SellRef | null = null;
@@ -2277,7 +2513,8 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     const sim = simRef.current;
     const t = sim.sellTarget;
     if (!t) return null;
-    const minY = sim.camY + 82 * TAP; // keep the tag below the top HUD
+    // keep the tag below the top HUD (THIRD PERSON places it in perspective instead)
+    const minY = thirdPerson ? -Infinity : sim.camY + 82 * TAP;
     if (t.kind === 'unit') {
       const u = sim.units.find((x) => x.id === t.id);
       if (!u || u.hp <= 0 || u.state === 'dying' || u.state === 'corpse') return null;
@@ -2370,6 +2607,13 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
 
   const jumpCameraToMinimap = (sx: number, sy: number) => {
     const sim = simRef.current;
+    if (thirdPerson) {
+      // THIRD PERSON: the camera turns to look at that point of the map
+      const wx = ((sx - MINIMAP.x) / MINIMAP.w) * WORLD_WIDTH;
+      const wy = clampN((sy - MINIMAP.y) / MINIMAP.h, 0, 1) * WORLD_HEIGHT;
+      sim.tpYaw = Math.atan2((wy - sim.tpFocusY) * DEPTH_W, wx - sim.tpFocusX);
+      return;
+    }
     const frac = (sx - MINIMAP.x) / MINIMAP.w;
     const fracY = Math.max(0, Math.min(1, (sy - MINIMAP.y) / MINIMAP.h));
     sim.camX = clampCam(frac * WORLD_WIDTH - VIEW_W / 2);
@@ -2385,6 +2629,30 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     if (sim.minimapPointer === e.pointerId) {
       jumpCameraToMinimap(coords.sx, coords.sy);
       return;
+    }
+    if (thirdPerson) {
+      const d = sim.tpDrag;
+      if (d && d.pointerId === e.pointerId) {
+        // THIRD PERSON, touch: sliding a finger on the right turns / tilts the camera
+        const dx = coords.sx - d.lx;
+        const dy = coords.sy - d.ly;
+        d.lx = coords.sx;
+        d.ly = coords.sy;
+        d.moved += Math.abs(dx) + Math.abs(dy);
+        sim.tpYaw += dx * TPS.touchYawPerPx;
+        sim.tpElev = clampN(sim.tpElev + dy * TPS.touchElevPerPx, TPS.elevMin, TPS.elevMax);
+        return;
+      }
+      if (e.pointerType !== 'touch') {
+        // THIRD PERSON, mouse: moving the pointer over the battlefield turns / tilts the camera
+        // that way (not while it is choosing where an item drops)
+        if (!sim.draggingItem && document.pointerLockElement !== canvasRef.current) {
+          sim.tpYaw += e.movementX * TPS.mouseYawPerPx;
+          sim.tpElev = clampN(sim.tpElev + e.movementY * TPS.mouseElevPerPx, TPS.elevMin, TPS.elevMax);
+        }
+        // (the pointer stays put while the camera moves: an outline follows the ground under it)
+        sim.tpPointer = { sx: coords.sx, sy: coords.sy };
+      }
     }
     if (sim.placePointer === e.pointerId) {
       // Sliding the finger moves the outline of the structure being placed
@@ -2419,9 +2687,21 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     if (sim.heroFirePointers.size === 0) tryCollectPickupsAt(coords.x, coords.y);
   };
 
+  /** THIRD PERSON: the mouse left the battlefield (over the HUD or off the window). */
+  const handleCanvasPointerLeave = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.pointerType !== 'touch') simRef.current.tpPointer = null;
+  };
+
   const handleCanvasPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const sim = simRef.current;
     if (sim.minimapPointer === e.pointerId) sim.minimapPointer = null;
+    if (sim.tpDrag && sim.tpDrag.pointerId === e.pointerId) {
+      // THIRD PERSON, touch: a finger that barely moved was a tap on the battlefield
+      const d = sim.tpDrag;
+      sim.tpDrag = null;
+      if (e.type !== 'pointercancel' && d.moved < 10 && performance.now() - d.at < 350) tpsTapAt(d.sx, d.sy);
+      return;
+    }
     if (sim.placePointer === e.pointerId) {
       // The finger lifted: install the armed structure there (over the top HUD = not yet)
       sim.placePointer = null;
@@ -2482,6 +2762,11 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
 
   const handleCanvasWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
     const sim = simRef.current;
+    if (thirdPerson) {
+      // THIRD PERSON: the wheel raises / lowers the camera
+      sim.tpElev = clampN(sim.tpElev + e.deltaY * 0.0015, TPS.elevMin, TPS.elevMax);
+      return;
+    }
     if (siege) {
       // The arena scrolls both ways
       sim.camX = clampCam(sim.camX + e.deltaX * 0.6);
@@ -2596,10 +2881,34 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       return;
     }
 
+    if (thirdPerson) {
+      const canvas = canvasRef.current;
+      const locked = !!canvas && document.pointerLockElement === canvas;
+      if (e.pointerType === 'mouse' || e.pointerType === 'pen' || locked) {
+        // THIRD PERSON, mouse: the camera turns just by moving the pointer; a click works as a tap
+        // there (picks up, sells, places) and fires toward it
+        setShowControlsHint(false);
+      } else if (!sim.draggingItem && coords.sx >= LOGICAL_WIDTH * 0.4) {
+        // THIRD PERSON, touch: a finger on the right turns the camera (a still tap taps there)
+        sim.tpDrag = {
+          pointerId: e.pointerId,
+          lx: coords.sx,
+          ly: coords.sy,
+          moved: 0,
+          at: performance.now(),
+          sx: coords.sx,
+          sy: coords.sy,
+        };
+        setShowControlsHint(false);
+        capture();
+        return;
+      }
+    }
+
     // Armed Turret / Tesla Coil / structure: the press shows its outline under the finger, which
     // can still be slid to the exact spot; it is installed where the finger lifts (a plain tap
     // or click installs it right there)
-    if (sim.placingUnit) {
+    if (sim.placingUnit && !thirdPerson) {
       if (coords.sy >= 72) {
         sim.mouseLogical = { x: coords.x, y: coords.y, insideRoad: true };
         sim.placePointer = e.pointerId;
@@ -2618,13 +2927,17 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     }
 
     sim.mouseLogical = { x: coords.x, y: coords.y, insideRoad: coords.insideRoad };
-    tryCollectPickupsAt(coords.x, coords.y);
+    if (thirdPerson) tpsCollectAt(coords.sx, coords.sy);
+    else tryCollectPickupsAt(coords.x, coords.y);
 
     // Tactical Counterplay: Tapping a deployed Red Barrel detonates it on command!
+    const tapCam = thirdPerson ? tpsCam() : null;
     const clickedRedBarrelIdx = sim.obstacles.findIndex(
       (o) =>
         o.type === 'red_barrel' &&
-        Math.hypot(o.x - coords.x, o.y - 10 - coords.y) <= 22 * TAP
+        (tapCam
+          ? tpsNear(tapCam, o.x, o.y, 10, 20, coords.sx, coords.sy)
+          : Math.hypot(o.x - coords.x, o.y - 10 - coords.y) <= 22 * TAP)
     );
     if (clickedRedBarrelIdx !== -1) {
       const rb = sim.obstacles[clickedRedBarrelIdx];
@@ -2636,10 +2949,13 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     // SELL, step 2: the sell tag above a selected structure was tapped → sell it
     if (sim.sellTarget) {
       const tag = getSellTag();
+      const tpTag = thirdPerson ? tpsSellTagAt() : null;
       if (
-        tag &&
-        Math.abs(coords.x - tag.x) <= SELL_TAG.hitW * TAP &&
-        Math.abs(coords.y - tag.y) <= SELL_TAG.hitH * TAP
+        tpTag
+          ? Math.abs(coords.sx - tpTag.sx) <= SELL_TAG.hitW && Math.abs(coords.sy - tpTag.sy) <= SELL_TAG.hitH
+          : tag &&
+            Math.abs(coords.x - tag.x) <= SELL_TAG.hitW * TAP &&
+            Math.abs(coords.y - tag.y) <= SELL_TAG.hitH * TAP
       ) {
         sellSelectedStructure();
         return;
@@ -2649,7 +2965,12 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     closeBarracksMenu(); // (a tap on the Barracks itself opens it again on release)
     // SELL, step 1: remember a tap that starts on a fixed structure (the tag shows on release)
     {
-      const struct = sim.phase === 'combat' ? findStructureAt(coords.x, coords.y) : null;
+      const struct =
+        sim.phase !== 'combat'
+          ? null
+          : thirdPerson
+            ? findStructureAtScreen(coords.sx, coords.sy)
+            : findStructureAt(coords.x, coords.y);
       sim.structTap = struct
         ? { ...struct, pointerId: e.pointerId, at: performance.now(), sx: coords.sx, sy: coords.sy }
         : null;
@@ -2661,8 +2982,13 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       setWeaponMenu(null);
       // Joystick only on the far-left 40% and only if no finger is already moving the hero:
       // while retreating, a second touch anywhere (even behind / diagonal) always shoots
-      if (!sim.heroJoy.active && !sim.heroJoyPending && coords.sx < LOGICAL_WIDTH * 0.4) {
-        if (siege) {
+      if (
+        !(thirdPerson && e.pointerType !== 'touch') &&
+        !sim.heroJoy.active &&
+        !sim.heroJoyPending &&
+        coords.sx < LOGICAL_WIDTH * 0.4
+      ) {
+        if (siege && !thirdPerson) {
           // SIEGE: infected come from the left too, so this zone also shoots. Sliding the finger
           // moves the hero; a tap or a still hold shoots where it touched (decided on move / up / step)
           sim.heroJoyPending = {
@@ -2774,8 +3100,11 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     // FORTRESS raises this cap a little with every horde
     let maxActiveZombies = maxActiveBase;
 
-    /** Campaign: the Infested Bus drives in once this much of the mission's enemy force is left. */
-    const infestedBusAt = Math.round(getMissionEnemyCount(mission, ultra) * 0.55);
+    /**
+     * Campaign: the Infested Bus drives in once this much of the mission's enemy force is left
+     * (counted after the opening guard, which already took its share: about mid-mission).
+     */
+    const infestedBusAt = Math.round(simRef.current.enemiesToSpawn * 0.4);
     /** Sends an INFESTED BUS in: from any side in SIEGE, from the far end of a lane on the highway. */
     const sendInfestedBus = () => {
       if (siege) spawnZombie('infested_bus');
@@ -2870,6 +3199,38 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     // HERO 360° AIM: the nearest zombie in range in ANY direction (up, down, ahead, behind).
     // With no enemy in range the hero always aims FORWARD (toward the enemy barricade) —
     // walking back to the bus never turns the gun around unless an enemy is on that side.
+    /**
+     * THIRD PERSON: the infected the hero's automatic sight picks — the nearest within reach,
+     * favouring what is in view of the camera and the one it is already on.
+     */
+    const tpsAutoTarget = (u: InternalUnit, range: number, allowFlyers: boolean): InternalUnit | null => {
+      const sim = simRef.current;
+      const fx = Math.cos(sim.tpYaw);
+      const fz = Math.sin(sim.tpYaw);
+      let best: InternalUnit | null = null;
+      let bestScore = Infinity;
+      for (const z of sim.units) {
+        if (z.team !== 'zombie' || z.hp <= 0 || z.state === 'corpse' || z.state === 'dying' || z.state === 'emerging') {
+          continue;
+        }
+        if (!allowFlyers && z.isFlying) continue;
+        const zp = bodyPt(z, u.x, u.y);
+        const d = Math.hypot(zp.x - u.x, (zp.y - u.y) * 1.2);
+        if (d > range) continue;
+        const gx = zp.x - u.x;
+        const gz = (zp.y - u.y) * DEPTH_W;
+        const gl = Math.hypot(gx, gz);
+        const inView = gl < 1 || (gx * fx + gz * fz) / gl >= TPS_AIM.cone;
+        let score = d * (inView ? 1 : TPS_AIM.behind);
+        if (z.id === sim.tpTargetId) score *= TPS_AIM.keepBonus;
+        if (score < bestScore) {
+          bestScore = score;
+          best = z;
+        }
+      }
+      return best;
+    };
+
     const heroAim = (u: InternalUnit, range: number, allowFlyers: boolean) => {
       const sim = simRef.current;
       const gunYManual = u.y - HERO_MUZZLE_Z;
@@ -3143,11 +3504,478 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
     };
 
     let animationFrameId: number;
+    /** THIRD PERSON: when the decals were last handed to the ground renderer (ms). */
+    let tpsDecalAt = 0;
+    /**
+     * THIRD PERSON frame: sky, the battlefield as a ground plane in perspective (WebGL), and
+     * every sprite standing on it as a billboard, far to near, seen from just behind the hero.
+     */
+    const drawTpsWorld = (ctx: CanvasRenderingContext2D) => {
+      const sim = simRef.current;
+      const W = LOGICAL_WIDTH;
+      const H = LOGICAL_HEIGHT;
+      const cam = tpsCam();
+      const liveProgress = liveBridgeRef.current.progress;
+
+      // The ground point the crosshair / a free pointer is over moves with the camera
+      if (document.pointerLockElement === canvasRef.current) {
+        const g = tpsScreenToGround(cam, TPS_CROSS.x, TPS_CROSS.y);
+        sim.mouseLogical = { x: g.x, y: g.y, insideRoad: true };
+      } else if (sim.tpPointer && sim.draggingItem) {
+        const g = tpsScreenToGround(cam, sim.tpPointer.sx, sim.tpPointer.sy);
+        sim.mouseLogical = { x: g.x, y: g.y, insideRoad: true };
+      }
+      // An armed structure stands in front of the hero
+      if (sim.placingUnit) {
+        const spot = tpsPlaceSpots(sim.placingUnit)[0];
+        sim.mouseLogical = { x: spot.x, y: spot.y, insideRoad: true };
+      }
+
+      // SKY and the horizon
+      drawTpsSky(ctx, cam, mission.biome, W, H);
+      const hz = tpsHorizon(cam);
+
+      // GROUND: the baked battlefield in perspective, hazed toward the horizon
+      let ground = tpsGroundRef.current;
+      if (!ground) {
+        ground = new TpsGround();
+        tpsGroundRef.current = ground;
+      }
+      const fog = tpsFogColor(mission.biome);
+      let drewGround = false;
+      if (ground.ok && canvasRef.current) {
+        ground.setGround(getBakedBiomeCanvas(mission.biome, mission.id, field), WORLD_WIDTH, WORLD_HEIGHT * DEPTH_W);
+        const nowMs = performance.now();
+        if (decalDirtyRef.current && decalCanvasRef.current && nowMs - tpsDecalAt > 700) {
+          ground.setDecals(decalCanvasRef.current);
+          decalDirtyRef.current = false;
+          tpsDecalAt = nowMs;
+        }
+        drewGround = ground.render(
+          cam,
+          canvasRef.current.width,
+          canvasRef.current.height,
+          W,
+          H,
+          fog,
+          TPS_FOG.near,
+          TPS_FOG.far
+        );
+        if (drewGround) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(-20, Math.max(-20, hz), W + 40, H + 40);
+          ctx.clip();
+          ctx.drawImage(ground.canvas, 0, 0, W, H);
+          ctx.restore();
+        }
+      }
+      if (!drewGround) {
+        // (no WebGL: plain earth fading into the haze)
+        const g = ctx.createLinearGradient(0, Math.max(0, hz), 0, H);
+        g.addColorStop(0, `rgb(${fog[0]}, ${fog[1]}, ${fog[2]})`);
+        g.addColorStop(1, '#3f3a2c');
+        ctx.fillStyle = g;
+        ctx.fillRect(0, Math.max(0, hz), W, H);
+      }
+
+      /** A sprite drawn by a world-space renderer around (x, y), stood up at that point. */
+      const billboard = (x: number, y: number, draw: () => void, scaleX = 1) => {
+        const p = tpsProject(cam, x, y, 0);
+        if (!p || p.sx < -260 || p.sx > W + 260 || p.sy < -200) return;
+        ctx.save();
+        ctx.translate(p.sx, p.sy);
+        ctx.scale(p.s * scaleX, p.s);
+        ctx.translate(-x, -y);
+        draw();
+        ctx.restore();
+      };
+      /** A shape lying on the ground, given as world points (only the part in front is drawn). */
+      const groundPath = (pts: { x: number; y: number }[]) => {
+        ctx.beginPath();
+        let n = 0;
+        for (const q of pts) {
+          const p = tpsProject(cam, q.x, q.y, 0);
+          if (!p) continue;
+          if (n === 0) ctx.moveTo(p.sx, p.sy);
+          else ctx.lineTo(p.sx, p.sy);
+          n++;
+        }
+        ctx.closePath();
+        return n >= 3;
+      };
+      /** Ellipse on the ground in world (x, y) radii. */
+      const groundEllipse = (cx: number, cy: number, rx: number, ry: number) => {
+        const pts: { x: number; y: number }[] = [];
+        for (let k = 0; k < 32; k++) {
+          const a = (k / 32) * Math.PI * 2;
+          pts.push({ x: cx + Math.cos(a) * rx, y: cy + Math.sin(a) * ry });
+        }
+        return groundPath(pts);
+      };
+      // Units face left / right on screen depending on which way the camera looks
+      const flip = -cam.fz >= 0 ? 1 : -1;
+
+      // Golden level-up shockwave spreading over the ground around the bus
+      if (sim.levelShockwaveTimer > 0) {
+        const prog = 1 - sim.levelShockwaveTimer / 1.15;
+        ctx.save();
+        ctx.strokeStyle = `rgba(253, 224, 71, ${Math.max(0, 1 - prog) * 0.85})`;
+        ctx.lineWidth = 3;
+        if (groundEllipse(BUS_CX, BUS_CY, 38 + prog * 460, (38 + prog * 460) / DEPTH_W)) ctx.stroke();
+        ctx.restore();
+      }
+      // Burning ground and acid puddles
+      for (const fz of sim.fireZones) billboard(fz.x, fz.y, () => renderFireZone(ctx, fz, sim.time));
+      for (const ap of sim.acidPools) billboard(ap.x, ap.y, () => renderAcidPools(ctx, [ap], sim.time));
+      // Where the armed tactical item will drop
+      if (sim.draggingItem) {
+        const cfg = TACTICAL_ITEM_CONFIGS[sim.draggingItem];
+        const tx = clampN(sim.mouseLogical.x, 20, WORLD_WIDTH - 20);
+        const ty = clampN(sim.mouseLogical.y, ROAD_Y_MIN + 4, ROAD_Y_MAX - 4);
+        const col = sim.draggingItem === 'red_barrel' ? '239, 68, 68' : sim.draggingItem === 'medkit' ? '74, 222, 128' : '56, 189, 248';
+        ctx.save();
+        if (groundEllipse(tx, ty, cfg.radius, cfg.radius / DEPTH_W)) {
+          ctx.fillStyle = `rgba(${col}, 0.25)`;
+          ctx.fill();
+          ctx.strokeStyle = `rgb(${col})`;
+          ctx.lineWidth = 2;
+          ctx.setLineDash([5, 4]);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+      // The stretch of the rim a rush pack will burst from
+      if (sim.rushWarningTimer > 0) {
+        const pulse = 0.35 + Math.abs(Math.sin(sim.time * 14)) * 0.45;
+        const rr =
+          sim.rushSide === 0
+            ? { x: 0, y: sim.rushWarningY - 24, w: 180, h: 48 }
+            : sim.rushSide === 1
+            ? { x: WORLD_WIDTH - 180, y: sim.rushWarningY - 24, w: 180, h: 48 }
+            : sim.rushSide === 2
+            ? { x: sim.rushWarningX - 34, y: ROAD_Y_MIN - 6, w: 68, h: 140 }
+            : { x: sim.rushWarningX - 34, y: ROAD_Y_MAX - 70, w: 68, h: 140 };
+        ctx.save();
+        const pts: { x: number; y: number }[] = [];
+        for (let k = 0; k <= 6; k++) pts.push({ x: rr.x + (rr.w * k) / 6, y: rr.y });
+        for (let k = 0; k <= 6; k++) pts.push({ x: rr.x + rr.w, y: rr.y + (rr.h * k) / 6 });
+        for (let k = 0; k <= 6; k++) pts.push({ x: rr.x + rr.w - (rr.w * k) / 6, y: rr.y + rr.h });
+        for (let k = 0; k <= 6; k++) pts.push({ x: rr.x, y: rr.y + rr.h - (rr.h * k) / 6 });
+        if (groundPath(pts)) {
+          ctx.fillStyle = `rgba(239, 68, 68, ${pulse * 0.38})`;
+          ctx.fill();
+          ctx.strokeStyle = `rgba(254, 202, 202, ${pulse})`;
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      // Outline of the structure being placed: its ground marks first, its see-through body sorted
+      // in depth with everyone else (the hero, nearer the camera, stays in front of it)
+      const ghosts: { x: number; y: number; draw: () => void }[] = [];
+      if (sim.placingUnit) {
+        const type = sim.placingUnit;
+        const faded = (draw: () => void) => () => {
+          ctx.save();
+          ctx.globalAlpha = 0.62;
+          draw();
+          ctx.restore();
+        };
+        if (type === 'barricade') {
+          const spot = placeWall(sim.mouseLogical.x, sim.mouseLogical.y, sim.wallTurn, sim.wallShownFlat);
+          sim.wallShownFlat = spot.flat;
+          const hl = spot.flat ? 75 : 20;
+          const hd = spot.flat ? 12 : 64;
+          ctx.save();
+          ctx.strokeStyle = 'rgba(250, 204, 21, 0.9)';
+          ctx.fillStyle = 'rgba(250, 204, 21, 0.12)';
+          ctx.lineWidth = 1.4;
+          ctx.setLineDash([5, 4]);
+          if (
+            groundPath([
+              { x: spot.x - hl, y: spot.y - hd },
+              { x: spot.x + hl, y: spot.y - hd },
+              { x: spot.x + hl, y: spot.y + hd },
+              { x: spot.x - hl, y: spot.y + hd },
+            ])
+          ) {
+            ctx.fill();
+            ctx.stroke();
+          }
+          ctx.restore();
+          for (const off of BARRICADE_SEGMENT_OFFSETS) {
+            const q = spot.flat ? { x: spot.x + off * BARRICADE_FLAT_SPACING, y: spot.y } : { x: spot.x, y: spot.y + off };
+            const ghost: RenderObstacle = { id: 'ghost', type: 'sandbags', x: q.x, y: q.y, z: 0, hp: 1, maxHp: 1, whiteFlashTimer: 0 };
+            ghosts.push({ x: q.x, y: q.y, draw: faded(() => billboard(q.x, q.y, () => renderTacticalObstacle(ctx, ghost, sim.time))) });
+          }
+        } else {
+          const range = SURVIVOR_CONFIGS[type].attackRange;
+          for (const at of tpsPlaceSpots(type)) {
+            const spot = clampPlacement(at.x, at.y);
+            ctx.save();
+            const col = type === 'tesla' ? '56, 189, 248' : '250, 204, 21';
+            if (range > 0 && groundEllipse(spot.x, spot.y, range, range / DEPTH_W)) {
+              ctx.fillStyle = `rgba(${col}, 0.1)`;
+              ctx.fill();
+              ctx.strokeStyle = `rgba(${col}, 0.85)`;
+              ctx.lineWidth = 1.4;
+              ctx.setLineDash([6, 5]);
+              ctx.stroke();
+            }
+            ctx.setLineDash([]);
+            ctx.strokeStyle = 'rgba(250, 204, 21, 0.95)';
+            ctx.lineWidth = 1.6;
+            if (groundEllipse(spot.x, spot.y, 22, 22 / DEPTH_W)) ctx.stroke();
+            ctx.restore();
+            ghosts.push({
+              x: spot.x,
+              y: spot.y,
+              draw: faded(() =>
+                billboard(spot.x, spot.y, () => renderPlacementGhost(ctx, type, spot.x, spot.y, 0, sim.time, false))
+              ),
+            });
+          }
+        }
+      }
+
+      // BILLBOARDS, far to near. Something as big as a bus standing between the camera and the
+      // hero is drawn see-through, so it never hides the fight
+      const heroU = sim.units.find((h) => h.isHero && h.hp > 0);
+      const heroZ = heroU ? tpsDepth(cam, heroU.x, heroU.y) : Infinity;
+      const seeThrough = (x: number, y: number, draw: () => void) => () => {
+        if (tpsDepth(cam, x, y) >= heroZ - 12) {
+          draw();
+          return;
+        }
+        ctx.save();
+        ctx.globalAlpha = 0.38;
+        draw();
+        ctx.restore();
+      };
+      const items: { z: number; draw: () => void }[] = [];
+      const add = (x: number, y: number, draw: () => void) => {
+        const z = tpsDepth(cam, x, y);
+        if (z > TPS.near) items.push({ z, draw });
+      };
+      // The convoy bus (seen end-on it is drawn a little narrower, and mirrored from the far side)
+      add(BUS_CX, BUS_CY, seeThrough(BUS_CX, BUS_CY, () =>
+        billboard(
+          BUS_CX,
+          BUS_CY,
+          () => {
+            ctx.save();
+            ctx.translate(BUS_CX - (sim.busX + 80), BUS_CY - (sim.busY + 74));
+            renderArmoredBus(
+              ctx,
+              sim.busX,
+              sim.busY,
+              sim.busHp,
+              sim.maxBusHp,
+              sim.time,
+              sim.billShotTimer,
+              sim.billFiringVisual,
+              liveProgress.spikedBumper,
+              liveProgress.weldedArmor,
+              sim.doorOpenTimer
+            );
+            ctx.restore();
+          },
+          flip * (Math.abs(cam.fz) + Math.abs(cam.fx) * 0.74)
+        )
+      ));
+      for (const u of sim.units) {
+        const drawU = () =>
+          billboard(u.x, u.y, () => {
+            const f0 = u.facing;
+            u.facing = (f0 * flip) as 1 | -1;
+            renderUnitSprite(ctx, u, sim.time);
+            u.facing = f0;
+          });
+        add(u.x, u.y, u.vehicle ? seeThrough(u.x, u.y, drawU) : drawU);
+      }
+      for (const o of sim.obstacles) add(o.x, o.y, () => billboard(o.x, o.y, () => renderTacticalObstacle(ctx, o, sim.time)));
+      for (const pk of sim.pickups) add(pk.x, pk.y, () => billboard(pk.x, pk.y, () => renderDropPickup(ctx, pk, sim.time)));
+      for (const c of sim.crows) add(c.x, c.y, () => billboard(c.x, c.y, () => renderCrow(ctx, c, sim.time)));
+      for (const hs of sim.heroShots) add(hs.x, hs.y, () => billboard(hs.x, hs.y, () => renderHeroShots(ctx, [hs], sim.time)));
+      for (const ab of sim.acidBlobs) add(ab.x, ab.y, () => billboard(ab.x, ab.y, () => renderAcidBlobs(ctx, [ab])));
+      for (const sh of sim.shells) add(sh.x, sh.y, () => billboard(sh.x, sh.y, () => renderTracersAndShells(ctx, [], [sh])));
+      for (const g of ghosts) add(g.x, g.y, g.draw);
+      items.sort((a, b) => b.z - a.z);
+      for (const it of items) it.draw();
+
+      // Bullet tracers and Tesla arcs (from about chest height)
+      const TH = 15;
+      for (const t of sim.tracers) {
+        const a = tpsProject(cam, t.x1, t.y1 + TH, TH);
+        const b = tpsProject(cam, t.x2, t.y2 + TH, TH);
+        if (!a || !b) continue;
+        const w = Math.max(0.8, t.width * Math.min(2.2, (a.s + b.s) / 2));
+        ctx.save();
+        ctx.globalAlpha = Math.max(0, t.life / t.maxLife);
+        ctx.lineCap = 'round';
+        ctx.strokeStyle = t.color;
+        ctx.lineWidth = w + 1.8;
+        ctx.beginPath();
+        ctx.moveTo(a.sx, a.sy);
+        ctx.lineTo(b.sx, b.sy);
+        ctx.stroke();
+        ctx.strokeStyle = t.coreColor;
+        ctx.lineWidth = Math.max(1, w * 0.75);
+        ctx.stroke();
+        ctx.restore();
+      }
+      for (const arc of sim.lightningArcs) {
+        ctx.save();
+        ctx.globalAlpha = Math.max(0, arc.life / arc.maxLife);
+        ctx.strokeStyle = '#bae6fd';
+        ctx.lineWidth = 2;
+        ctx.shadowColor = '#38bdf8';
+        ctx.shadowBlur = 6;
+        ctx.beginPath();
+        let n = 0;
+        for (const q of arc.points) {
+          const p = tpsProject(cam, q.x, q.y + 14, 14);
+          if (!p) continue;
+          if (n++ === 0) ctx.moveTo(p.sx, p.sy);
+          else ctx.lineTo(p.sx, p.sy);
+        }
+        if (n > 1) ctx.stroke();
+        ctx.restore();
+      }
+      // Blood and sparks
+      for (const pt of sim.particles) {
+        const p = tpsProject(cam, pt.x, pt.y, pt.z);
+        if (!p) continue;
+        ctx.fillStyle = pt.color;
+        ctx.beginPath();
+        ctx.arc(p.sx, p.sy, Math.max(0.7, pt.size * 0.62 * p.s), 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // The hero's automatic sight: brackets on the infected it is aiming at
+      const tgt = sim.tpTargetId ? sim.units.find((z) => z.id === sim.tpTargetId && z.hp > 0) : null;
+      if (tgt) {
+        const p = tpsProject(cam, tgt.x, tgt.y, (tgt.isFlying ? FLYER_HOVER_Z : 0) + (tgt.vehicle ? 38 : 18));
+        if (p) {
+          const r = clampN((tgt.vehicle ? 70 : 16) * p.s, 9, 120);
+          const k = r * 0.45;
+          const pulse = 1 + Math.sin(sim.time * 10) * 0.06;
+          ctx.save();
+          ctx.translate(p.sx, p.sy);
+          ctx.scale(pulse, pulse);
+          ctx.strokeStyle = '#f87171';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          for (const [sxs, sys] of [
+            [-1, -1],
+            [1, -1],
+            [1, 1],
+            [-1, 1],
+          ]) {
+            ctx.moveTo(sxs * r, sys * r + -sys * k);
+            ctx.lineTo(sxs * r, sys * r);
+            ctx.lineTo(sxs * r + -sxs * k, sys * r);
+          }
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+
+      // Comic popups ("17? / WACK!")
+      for (const ft of sim.floatingTexts) {
+        const p = tpsProject(cam, ft.x, ft.y, ft.z + 10);
+        if (!p) continue;
+        ctx.save();
+        ctx.translate(p.sx, p.sy);
+        const sc = clampN(p.s * 1.15, 0.8, 1.9);
+        ctx.scale(sc, sc);
+        ctx.textAlign = 'center';
+        ctx.lineJoin = 'round';
+        if (ft.subText) {
+          ctx.font = '800 11.5px "Chakra Petch", sans-serif';
+          ctx.lineWidth = 2.6;
+          ctx.strokeStyle = '#121014';
+          ctx.strokeText(ft.text, 0, -7);
+          ctx.fillStyle = '#fde047';
+          ctx.fillText(ft.text, 0, -7);
+          ctx.font = '800 8px "Chakra Petch", sans-serif';
+          ctx.lineWidth = 2.2;
+          ctx.strokeText(ft.subText, 0, 2);
+          ctx.fillStyle = ft.subText === 'CRIT!' || ft.subText === 'SMASH!' ? '#fb7185' : '#fb923c';
+          ctx.fillText(ft.subText, 0, 2);
+        } else {
+          ctx.font = ft.isComic ? '800 10px "Chakra Petch", sans-serif' : '700 8.5px "Chakra Petch", sans-serif';
+          ctx.lineWidth = 2.4;
+          ctx.strokeStyle = '#121014';
+          ctx.strokeText(ft.text, 0, 0);
+          ctx.fillStyle = ft.color;
+          ctx.fillText(ft.text, 0, 0);
+        }
+        ctx.restore();
+      }
+
+      // SELL TAG over the selected structure
+      const at = tpsSellTagAt();
+      if (at) {
+        const pulse = 1 + Math.sin(sim.time * 7) * 0.05;
+        ctx.save();
+        ctx.strokeStyle = 'rgba(253, 224, 71, 0.95)';
+        ctx.lineWidth = 1.4;
+        ctx.setLineDash([4, 3]);
+        ctx.lineDashOffset = -sim.time * 14;
+        if (groundEllipse(at.tag.ax, at.tag.ay, 24, 24 / DEPTH_W)) ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.translate(at.sx, at.sy);
+        ctx.scale(pulse, pulse);
+        ctx.fillStyle = '#facc15';
+        ctx.beginPath();
+        ctx.moveTo(-4.5, SELL_TAG.h / 2 - 0.5);
+        ctx.lineTo(4.5, SELL_TAG.h / 2 - 0.5);
+        ctx.lineTo(0, SELL_TAG.h / 2 + 5);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = 'rgba(24, 20, 12, 0.95)';
+        ctx.strokeStyle = '#facc15';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.roundRect(-SELL_TAG.w / 2, -SELL_TAG.h / 2, SELL_TAG.w, SELL_TAG.h, 5);
+        ctx.fill();
+        ctx.stroke();
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.font = '800 8.5px "Chakra Petch", sans-serif';
+        ctx.fillStyle = '#fde047';
+        ctx.fillText(`💰 VENDER +${at.tag.refund}`, 0, 0.5);
+        ctx.restore();
+      }
+
+      // Crosshair while the mouse steers the camera
+      if (document.pointerLockElement === canvasRef.current) {
+        ctx.save();
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(TPS_CROSS.x - 7, TPS_CROSS.y);
+        ctx.lineTo(TPS_CROSS.x - 2.5, TPS_CROSS.y);
+        ctx.moveTo(TPS_CROSS.x + 2.5, TPS_CROSS.y);
+        ctx.lineTo(TPS_CROSS.x + 7, TPS_CROSS.y);
+        ctx.moveTo(TPS_CROSS.x, TPS_CROSS.y - 7);
+        ctx.lineTo(TPS_CROSS.x, TPS_CROSS.y - 2.5);
+        ctx.moveTo(TPS_CROSS.x, TPS_CROSS.y + 2.5);
+        ctx.lineTo(TPS_CROSS.x, TPS_CROSS.y + 7);
+        ctx.stroke();
+        ctx.restore();
+      }
+    };
+
     let lastTime = performance.now();
     let uiSyncAccumulator = 0;
 
     const step = (now: number) => {
-      const rawDt = Math.min(0.05, (now - lastTime) / 1000);
+      // (never backwards: a frame stamped a hair before the previous one counts as no time)
+      const rawDt = Math.max(0, Math.min(0.05, (now - lastTime) / 1000));
       lastTime = now;
       const sim = simRef.current;
 
@@ -3190,6 +4018,30 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
             sim.camX += (target - sim.camX) * Math.min(1, dt * 7);
             const targetY = clampCamY(heroU.y - CAM_FOCUS_Y);
             sim.camY += (targetY - sim.camY) * Math.min(1, dt * 6);
+          }
+          if (thirdPerson) {
+            // THIRD PERSON: the arrow keys turn / tilt the camera, which follows the hero
+            const k = sim.keysPressed;
+            const turn = (k.has('arrowright') ? 1 : 0) - (k.has('arrowleft') ? 1 : 0);
+            const tilt = (k.has('arrowup') ? 1 : 0) - (k.has('arrowdown') ? 1 : 0);
+            sim.tpYaw += turn * TPS.keyYaw * rawDt;
+            sim.tpElev = clampN(sim.tpElev - tilt * TPS.keyElev * rawDt, TPS.elevMin, TPS.elevMax);
+            // The mouse resting near the left / right edge keeps the camera turning that way
+            const mp = sim.tpPointer;
+            if (mp && !sim.draggingItem) {
+              const fx = mp.sx / LOGICAL_WIDTH;
+              const edge =
+                fx < TPS.edge ? -(1 - fx / TPS.edge) : fx > 1 - TPS.edge ? (fx - (1 - TPS.edge)) / TPS.edge : 0;
+              sim.tpYaw += clampN(edge, -1, 1) * TPS.edgeYaw * rawDt;
+            }
+            if (heroU) {
+              const a = Math.min(1, rawDt * TPS.follow);
+              sim.tpFocusX += (heroU.x - sim.tpFocusX) * a;
+              sim.tpFocusY += (heroU.y - sim.tpFocusY) * a;
+            }
+            // (announcements meant for the middle of the screen float up in front of the hero)
+            sim.camX = sim.tpFocusX - 360;
+            sim.camY = sim.tpFocusY - 190;
           }
         }
 
@@ -4491,7 +5343,22 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
               const joy = sim.heroJoy;
               let mx = joy.active ? joy.dx : 0;
               let my = joy.active ? joy.dy : 0;
-              if (!joy.active && (wasdDx !== 0 || wasdDy !== 0)) {
+              if (thirdPerson) {
+                // THIRD PERSON: W/S walk along the camera, A/D sideways (the joystick likewise);
+                // the arrow keys turn the camera instead
+                let fwd = joy.active ? -joy.dy : (keys.has('w') ? 1 : 0) - (keys.has('s') ? 1 : 0);
+                let side = joy.active ? joy.dx : (keys.has('d') ? 1 : 0) - (keys.has('a') ? 1 : 0);
+                const len = Math.hypot(fwd, side);
+                if (len > 1) {
+                  fwd /= len;
+                  side /= len;
+                }
+                const cfx = Math.cos(sim.tpYaw);
+                const cfz = Math.sin(sim.tpYaw);
+                mx = cfx * fwd - cfz * side;
+                // (ground depth is weighted, so the same pace in every direction)
+                my = (cfz * fwd + cfx * side) / (DEPTH_W * 0.8);
+              } else if (!joy.active && (wasdDx !== 0 || wasdDy !== 0)) {
                 const len = Math.hypot(wasdDx, wasdDy) || 1;
                 mx = wasdDx / len;
                 my = wasdDy / len;
@@ -4521,6 +5388,31 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
               if (sim.heroDryFireCd > 0) sim.heroDryFireCd -= dt;
               if (sim.heroAimTimer > 0) sim.heroAimTimer -= dt;
               else u.heroAim = (u.heroAim ?? 0) * Math.pow(0.02, dt); // gun eases back to level
+              // THIRD PERSON: the hero picks up what it walks over, aims by itself at the nearest
+              // infected (what is in view first) and fires whenever one is in range; an empty
+              // weapon reloads by itself
+              let autoFire = false;
+              if (thirdPerson) {
+                for (let i = sim.pickups.length - 1; i >= 0; i--) {
+                  const pk = sim.pickups[i];
+                  if (Math.hypot(pk.x - u.x, (pk.y - u.y) * DEPTH_W) <= 30) collectPickupIndex(i);
+                }
+                if (sim.heroFirePointers.size === 0) {
+                  const tgt = tpsAutoTarget(u, hw.category === 'melee' ? hw.range + 8 : hw.range, hw.category !== 'melee');
+                  sim.tpTargetId = tgt ? tgt.id : null;
+                  if (tgt) {
+                    const zx = tgt.vehicle ? clampN(u.x, tgt.x - INFESTED_BUS.hw, tgt.x + INFESTED_BUS.hw) : tgt.x;
+                    const zy = tgt.vehicle ? tgt.y - 38 : tgt.y - 15 - (tgt.isFlying ? FLYER_HOVER_Z * 0.7 : 0);
+                    sim.heroAimPoint = { x: zx, y: zy };
+                    autoFire = true;
+                  } else if (!sim.heroTapAttack) {
+                    sim.heroAimPoint = null;
+                  }
+                } else {
+                  sim.tpTargetId = null;
+                }
+                if (hw.magSize > 0 && sim.heroAmmo[hw.id] <= 0 && sim.heroReload <= 0) requestHeroReload();
+              }
               let heldFire = keys.has('j') || keys.has('k');
               sim.heroFirePointers.forEach((t0) => {
                 if (now - t0 >= HOLD_TO_FIRE_MS) heldFire = true;
@@ -4531,7 +5423,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
                 if (!pressing) sim.heroFireLock = false; // released → next press can fire
                 else if (!(hw.reloadPerShell && sim.heroReload > 0)) heldFire = false;
               }
-              const wantsAttack = heldFire || sim.heroTapAttack;
+              const wantsAttack = heldFire || sim.heroTapAttack || autoFire;
 
               if (sim.heroReload > 0) {
                 // Shotgun can interrupt its shell-by-shell reload to fire what it has
@@ -5662,14 +6554,28 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
               setHeroAmmoHud({ ammo: sim.heroAmmo[hw.id], mag: hw.magSize, reloading: sim.heroReload > 0 });
               setHeroRespawnIn(sim.heroRespawnTimer > 0 ? Math.ceil(sim.heroRespawnTimer) : 0);
             }
-            setRushWarningState({
-              active: sim.rushWarningTimer > 0,
-              yPct: Math.round((((sim.rushWarningY - sim.camY) * ZOOM) / LOGICAL_HEIGHT) * 100),
-              xPct: siege
-                ? Math.round((((sim.rushWarningX - sim.camX) * ZOOM) / LOGICAL_WIDTH) * 100)
-                : null,
-              side: sim.rushSide,
-            });
+            if (thirdPerson) {
+              // THIRD PERSON: the warning sits where the rush will come from on screen, or at the
+              // edge on its side when that is out of view
+              const cam = tpsCam();
+              const rp = tpsProject(cam, sim.rushWarningX, sim.rushWarningY, 20);
+              const lat = (sim.rushWarningY * DEPTH_W - cam.z) * cam.fx - (sim.rushWarningX - cam.x) * cam.fz;
+              setRushWarningState({
+                active: sim.rushWarningTimer > 0,
+                yPct: rp ? Math.round((rp.sy / LOGICAL_HEIGHT) * 100) : 50,
+                xPct: rp ? Math.round((rp.sx / LOGICAL_WIDTH) * 100) : lat >= 0 ? 90 : 10,
+                side: sim.rushSide,
+              });
+            } else {
+              setRushWarningState({
+                active: sim.rushWarningTimer > 0,
+                yPct: Math.round((((sim.rushWarningY - sim.camY) * ZOOM) / LOGICAL_HEIGHT) * 100),
+                xPct: siege
+                  ? Math.round((((sim.rushWarningX - sim.camX) * ZOOM) / LOGICAL_WIDTH) * 100)
+                  : null,
+                side: sim.rushSide,
+              });
+            }
           }
         }
       }
@@ -5687,303 +6593,307 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
           const sy = (Math.random() - 0.5) * sim.screenShake;
           ctx.translate(sx, sy);
         }
-        // Camera: everything below is drawn in world coordinates (SIEGE looks from further away)
-        if (ZOOM !== 1) ctx.scale(ZOOM, ZOOM);
-        ctx.translate(-Math.round(sim.camX * 2) / 2, -Math.round(sim.camY * 2) / 2);
+        if (thirdPerson) {
+          // THIRD PERSON: the same battle seen from behind the hero, in perspective
+          drawTpsWorld(ctx);
+        } else {
+          // Camera: everything below is drawn in world coordinates (SIEGE looks from further away)
+          if (ZOOM !== 1) ctx.scale(ZOOM, ZOOM);
+          ctx.translate(-Math.round(sim.camX * 2) / 2, -Math.round(sim.camY * 2) / 2);
 
-        // LAYER 0: 2.5x HiDPI Cached Biome Background + Live Biome Details
-        renderBiomeBackground(ctx, mission.biome, sim.time, mission.id, field);
+          // LAYER 0: 2.5x HiDPI Cached Biome Background + Live Biome Details
+          renderBiomeBackground(ctx, mission.biome, sim.time, mission.id, field);
 
-        // LAYER 1: 2x HiDPI Persistent Decal Buffer (Blood puddles, blast craters & spent shells)
-        if (decalCanvasRef.current) {
-          ctx.drawImage(decalCanvasRef.current, 0, 0, WORLD_WIDTH, WORLD_HEIGHT);
-        }
-
-        // Golden Commander Level-Up Shockwave Ring expanding across the road!
-        if (sim.levelShockwaveTimer > 0) {
-          const prog = 1 - sim.levelShockwaveTimer / 1.15;
-          const rx = 38 + prog * 460;
-          const ry = 16 + prog * 135;
-          ctx.save();
-          ctx.strokeStyle = `rgba(253, 224, 71, ${Math.max(0, 1 - prog) * 0.85})`;
-          ctx.lineWidth = 4.5 * (1 - prog * 0.6);
-          ctx.beginPath();
-          ctx.ellipse(
-            siege ? BUS_CX : sim.busX + 115,
-            siege ? BUS_CY : (ROAD_Y_MIN + ROAD_Y_MAX) / 2,
-            rx,
-            ry,
-            0,
-            0,
-            Math.PI * 2
-          );
-          ctx.stroke();
-          ctx.restore();
-        }
-
-        // LAYER 1.5: Active Ground Napalm Fire Zones
-        for (let i = 0; i < sim.fireZones.length; i++) {
-          renderFireZone(ctx, sim.fireZones[i], sim.time);
-        }
-        renderAcidPools(ctx, sim.acidPools, sim.time);
-
-        // 2-Tap Tactical Target Zone on the Road (Color-coded Crosshair + Drop Guide!)
-        if (sim.draggingItem) {
-          const cfg = TACTICAL_ITEM_CONFIGS[sim.draggingItem];
-          const tx = siege
-            ? clampN(sim.mouseLogical.x, 20, WORLD_WIDTH - 20)
-            : Math.max(142, Math.min(sim.barricadeX - 22, sim.mouseLogical.x));
-          const ty = Math.max(ROAD_Y_MIN + 4, Math.min(ROAD_Y_MAX - 4, sim.mouseLogical.y));
-          const pulse = 0.85 + Math.sin(sim.time * 9) * 0.15;
-          const strokeCol =
-            sim.draggingItem === 'red_barrel'
-              ? '#ef4444'
-              : sim.draggingItem === 'medkit'
-              ? '#4ade80'
-              : '#38bdf8';
-          const fillCol =
-            sim.draggingItem === 'red_barrel'
-              ? 'rgba(239, 68, 68, 0.25)'
-              : sim.draggingItem === 'medkit'
-              ? 'rgba(74, 222, 128, 0.23)'
-              : 'rgba(56, 189, 248, 0.23)';
-
-          ctx.save();
-          ctx.fillStyle = fillCol;
-          ctx.beginPath();
-          ctx.ellipse(tx, ty, cfg.radius * pulse, cfg.radius * 0.45 * pulse, 0, 0, Math.PI * 2);
-          ctx.fill();
-
-          ctx.strokeStyle = strokeCol;
-          ctx.lineWidth = 2;
-          ctx.setLineDash([5, 4]);
-          ctx.beginPath();
-          ctx.ellipse(tx, ty, cfg.radius * pulse, cfg.radius * 0.45 * pulse, 0, 0, Math.PI * 2);
-          ctx.stroke();
-
-          // Vertical drop trajectory line & center crosshair
-          ctx.lineWidth = 1.4;
-          ctx.beginPath();
-          ctx.moveTo(tx, ty - 42);
-          ctx.lineTo(tx, ty);
-          ctx.stroke();
-          ctx.setLineDash([]);
-
-          ctx.beginPath();
-          ctx.moveTo(tx - 8, ty);
-          ctx.lineTo(tx + 8, ty);
-          ctx.moveTo(tx, ty - 5);
-          ctx.lineTo(tx, ty + 5);
-          ctx.stroke();
-          ctx.restore();
-        }
-
-        // Telegraphed Rush Lane Indicator drawn directly on road right edge
-        if (sim.rushWarningTimer > 0) {
-          const pulse = 0.35 + Math.abs(Math.sin(sim.time * 14)) * 0.45;
-          // Highway: the lane at the far end. SIEGE: the stretch of the rim they will burst from
-          const rr = !siege
-            ? { x: sim.barricadeX - 115, y: sim.rushWarningY - 12, w: 110, h: 24 }
-            : sim.rushSide === 0
-            ? { x: 0, y: sim.rushWarningY - 24, w: 180, h: 48 }
-            : sim.rushSide === 1
-            ? { x: WORLD_WIDTH - 180, y: sim.rushWarningY - 24, w: 180, h: 48 }
-            : sim.rushSide === 2
-            ? { x: sim.rushWarningX - 34, y: ROAD_Y_MIN - 6, w: 68, h: 140 }
-            : { x: sim.rushWarningX - 34, y: ROAD_Y_MAX - 70, w: 68, h: 140 };
-          ctx.fillStyle = `rgba(239, 68, 68, ${pulse * 0.38})`;
-          ctx.fillRect(rr.x, rr.y, rr.w, rr.h);
-          ctx.strokeStyle = `rgba(254, 202, 202, ${pulse})`;
-          ctx.lineWidth = 1.5 * TAP;
-          ctx.strokeRect(rr.x, rr.y, rr.w, rr.h);
-        }
-
-        // LAYER 2: Barricade & Y-Sorted 2.5D Entities
-        if (sim.barricadeHp > 0) {
-          renderBarricade(
-            ctx,
-            sim.barricadeX,
-            sim.barricadeHp,
-            sim.maxBarricadeHp,
-            sim.barricadeShake,
-            sim.time
-          );
-        }
-
-        type DrawableItem =
-          | { kind: 'unit'; y: number; data: InternalUnit }
-          | { kind: 'obs'; y: number; data: RenderObstacle }
-          | { kind: 'pickup'; y: number; data: RenderPickup }
-          | { kind: 'bus'; y: number };
-
-        const drawables: DrawableItem[] = [
-          { kind: 'bus', y: sim.busY + 66 },
-          ...sim.units.map((u) => ({ kind: 'unit' as const, y: u.y, data: u })),
-          ...sim.obstacles.map((o) => ({ kind: 'obs' as const, y: o.y, data: o })),
-          ...sim.pickups.map((p) => ({ kind: 'pickup' as const, y: p.y, data: p })),
-        ];
-
-        drawables.sort((a, b) => a.y - b.y);
-
-        drawables.forEach((item) => {
-          if (item.kind === 'bus') {
-            renderArmoredBus(
-              ctx,
-              sim.busX,
-              sim.busY,
-              sim.busHp,
-              sim.maxBusHp,
-              sim.time,
-              sim.billShotTimer,
-              sim.billFiringVisual,
-              liveProgress.spikedBumper,
-              liveProgress.weldedArmor,
-              sim.doorOpenTimer
-            );
-          } else if (item.kind === 'unit') {
-            renderUnitSprite(ctx, item.data, sim.time);
-          } else if (item.kind === 'obs') {
-            renderTacticalObstacle(ctx, item.data, sim.time);
-          } else if (item.kind === 'pickup') {
-            renderDropPickup(ctx, item.data, sim.time);
+          // LAYER 1: 2x HiDPI Persistent Decal Buffer (Blood puddles, blast craters & spent shells)
+          if (decalCanvasRef.current) {
+            ctx.drawImage(decalCanvasRef.current, 0, 0, WORLD_WIDTH, WORLD_HEIGHT);
           }
-        });
 
-        // Placement preview for an armed Turret / Tesla Coil (follows the pointer on the road)
-        if (sim.placingUnit) {
-          // (the Watchtower card shows both of its towers)
-          const twins = SURVIVOR_CONFIGS[sim.placingUnit].isTower ? [-TOWER_PAIR_OFFSET, TOWER_PAIR_OFFSET] : [0];
-          for (const off of twins) {
-            const spot =
-              sim.placingUnit === 'barricade'
-                ? placeWall(sim.mouseLogical.x, sim.mouseLogical.y, sim.wallTurn, sim.wallShownFlat)
-                : { ...clampPlacement(sim.mouseLogical.x + off, sim.mouseLogical.y), flat: false };
-            if (sim.placingUnit === 'barricade') sim.wallShownFlat = spot.flat;
-            renderPlacementGhost(
-              ctx,
-              sim.placingUnit,
-              spot.x,
-              spot.y,
-              SURVIVOR_CONFIGS[sim.placingUnit].attackRange,
-              sim.time,
-              spot.flat
-            );
-          }
-        }
-
-        // LAYER 3: Supersonic Sniper Trails, Shotgun Pellets & Ejected Brass Shells
-        renderTracersAndShells(ctx, sim.tracers, sim.shells);
-        renderLightningArcs(ctx, sim.lightningArcs);
-        renderAcidBlobs(ctx, sim.acidBlobs);
-        renderHeroShots(ctx, sim.heroShots, sim.time);
-
-        // LAYER 4: Foreground Left Military Truck & Oil Drums
-        if (!siege) renderForegroundLeftProps(ctx);
-
-        // LAYER 5: 1/4-Res Additive Dynamic Lightmap + Cinematic Top Vignette
-        renderDynamicLightmap(
-          ctx,
-          mission.biome,
-          sim.time,
-          sim.busX,
-          sim.busY,
-          sim.units,
-          sim.fireZones,
-          sim.obstacles,
-          sim.tracers,
-          sim.lightningArcs,
-          sim.acidPools,
-          WORLD_WIDTH,
-          WORLD_HEIGHT
-        );
-
-        // LAYER 6: Flying Crows, Blood Particles & Crisp Comic Popups ("17? / WACK!")
-        sim.crows.forEach((c) => renderCrow(ctx, c, sim.time));
-
-        sim.particles.forEach((p) => {
-          ctx.fillStyle = p.color;
-          ctx.beginPath();
-          ctx.arc(p.x, p.y - p.z, p.size * 0.62, 0, Math.PI * 2);
-          ctx.fill();
-        });
-
-        sim.floatingTexts.forEach((ft) => {
-          ctx.save();
-          // Zoomed-out SIEGE view: popups are drawn bigger so they stay readable
-          ctx.translate(ft.x, ft.y - ft.z);
-          if (siege) ctx.scale(1.45, 1.45);
-          const tx = 0;
-          const ty = 0;
-          ctx.textAlign = 'center';
-          ctx.lineJoin = 'round';
-
-          if (ft.subText) {
-            ctx.font = '800 11.5px "Chakra Petch", sans-serif';
-            ctx.lineWidth = 2.6;
-            ctx.strokeStyle = '#121014';
-            ctx.strokeText(ft.text, tx, ty - 7);
-            ctx.fillStyle = '#fde047';
-            ctx.fillText(ft.text, tx, ty - 7);
-
-            ctx.font = '800 8px "Chakra Petch", sans-serif';
-            ctx.lineWidth = 2.2;
-            ctx.strokeText(ft.subText, tx, ty + 2);
-            ctx.fillStyle = ft.subText === 'CRIT!' || ft.subText === 'SMASH!' ? '#fb7185' : '#fb923c';
-            ctx.fillText(ft.subText, tx, ty + 2);
-          } else {
-            ctx.font = ft.isComic
-              ? '800 10px "Chakra Petch", sans-serif'
-              : '700 8.5px "Chakra Petch", sans-serif';
-            ctx.lineWidth = 2.4;
-            ctx.strokeStyle = '#121014';
-            ctx.strokeText(ft.text, tx, ty);
-            ctx.fillStyle = ft.color;
-            ctx.fillText(ft.text, tx, ty);
-          }
-          ctx.restore();
-        });
-
-        // SELL TAG: floats above the fixed structure the player tapped (tap the tag to sell it)
-        {
-          const tag = getSellTag();
-          if (tag) {
-            const pulse = 1 + Math.sin(sim.time * 7) * 0.05;
+          // Golden Commander Level-Up Shockwave Ring expanding across the road!
+          if (sim.levelShockwaveTimer > 0) {
+            const prog = 1 - sim.levelShockwaveTimer / 1.15;
+            const rx = 38 + prog * 460;
+            const ry = 16 + prog * 135;
             ctx.save();
-            ctx.strokeStyle = 'rgba(253, 224, 71, 0.95)';
-            ctx.lineWidth = 1.4;
-            ctx.setLineDash([4, 3]);
-            ctx.lineDashOffset = -sim.time * 14;
+            ctx.strokeStyle = `rgba(253, 224, 71, ${Math.max(0, 1 - prog) * 0.85})`;
+            ctx.lineWidth = 4.5 * (1 - prog * 0.6);
             ctx.beginPath();
-            if (tag.box) ctx.roundRect(tag.box.x, tag.box.y, tag.box.w, tag.box.h, 5);
-            else ctx.ellipse(tag.ax, tag.ay + 1, 18, 7, 0, 0, Math.PI * 2);
+            ctx.ellipse(
+              siege ? BUS_CX : sim.busX + 115,
+              siege ? BUS_CY : (ROAD_Y_MIN + ROAD_Y_MAX) / 2,
+              rx,
+              ry,
+              0,
+              0,
+              Math.PI * 2
+            );
+            ctx.stroke();
+            ctx.restore();
+          }
+
+          // LAYER 1.5: Active Ground Napalm Fire Zones
+          for (let i = 0; i < sim.fireZones.length; i++) {
+            renderFireZone(ctx, sim.fireZones[i], sim.time);
+          }
+          renderAcidPools(ctx, sim.acidPools, sim.time);
+
+          // 2-Tap Tactical Target Zone on the Road (Color-coded Crosshair + Drop Guide!)
+          if (sim.draggingItem) {
+            const cfg = TACTICAL_ITEM_CONFIGS[sim.draggingItem];
+            const tx = siege
+              ? clampN(sim.mouseLogical.x, 20, WORLD_WIDTH - 20)
+              : Math.max(142, Math.min(sim.barricadeX - 22, sim.mouseLogical.x));
+            const ty = Math.max(ROAD_Y_MIN + 4, Math.min(ROAD_Y_MAX - 4, sim.mouseLogical.y));
+            const pulse = 0.85 + Math.sin(sim.time * 9) * 0.15;
+            const strokeCol =
+              sim.draggingItem === 'red_barrel'
+                ? '#ef4444'
+                : sim.draggingItem === 'medkit'
+                ? '#4ade80'
+                : '#38bdf8';
+            const fillCol =
+              sim.draggingItem === 'red_barrel'
+                ? 'rgba(239, 68, 68, 0.25)'
+                : sim.draggingItem === 'medkit'
+                ? 'rgba(74, 222, 128, 0.23)'
+                : 'rgba(56, 189, 248, 0.23)';
+
+            ctx.save();
+            ctx.fillStyle = fillCol;
+            ctx.beginPath();
+            ctx.ellipse(tx, ty, cfg.radius * pulse, cfg.radius * 0.45 * pulse, 0, 0, Math.PI * 2);
+            ctx.fill();
+
+            ctx.strokeStyle = strokeCol;
+            ctx.lineWidth = 2;
+            ctx.setLineDash([5, 4]);
+            ctx.beginPath();
+            ctx.ellipse(tx, ty, cfg.radius * pulse, cfg.radius * 0.45 * pulse, 0, 0, Math.PI * 2);
+            ctx.stroke();
+
+            // Vertical drop trajectory line & center crosshair
+            ctx.lineWidth = 1.4;
+            ctx.beginPath();
+            ctx.moveTo(tx, ty - 42);
+            ctx.lineTo(tx, ty);
             ctx.stroke();
             ctx.setLineDash([]);
 
-            ctx.translate(tag.x, tag.y);
-            ctx.scale(pulse * TAP, pulse * TAP);
-            ctx.fillStyle = '#facc15';
             ctx.beginPath();
-            ctx.moveTo(-4.5, SELL_TAG.h / 2 - 0.5);
-            ctx.lineTo(4.5, SELL_TAG.h / 2 - 0.5);
-            ctx.lineTo(0, SELL_TAG.h / 2 + 5);
-            ctx.closePath();
-            ctx.fill();
-            ctx.fillStyle = 'rgba(24, 20, 12, 0.95)';
-            ctx.strokeStyle = '#facc15';
-            ctx.lineWidth = 1.6;
-            ctx.beginPath();
-            ctx.roundRect(-SELL_TAG.w / 2, -SELL_TAG.h / 2, SELL_TAG.w, SELL_TAG.h, 5);
-            ctx.fill();
+            ctx.moveTo(tx - 8, ty);
+            ctx.lineTo(tx + 8, ty);
+            ctx.moveTo(tx, ty - 5);
+            ctx.lineTo(tx, ty + 5);
             ctx.stroke();
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            ctx.font = '800 8.5px "Chakra Petch", sans-serif';
-            ctx.fillStyle = '#fde047';
-            ctx.fillText(`💰 VENDER +${tag.refund}`, 0, 0.5);
             ctx.restore();
           }
-        }
 
+          // Telegraphed Rush Lane Indicator drawn directly on road right edge
+          if (sim.rushWarningTimer > 0) {
+            const pulse = 0.35 + Math.abs(Math.sin(sim.time * 14)) * 0.45;
+            // Highway: the lane at the far end. SIEGE: the stretch of the rim they will burst from
+            const rr = !siege
+              ? { x: sim.barricadeX - 115, y: sim.rushWarningY - 12, w: 110, h: 24 }
+              : sim.rushSide === 0
+              ? { x: 0, y: sim.rushWarningY - 24, w: 180, h: 48 }
+              : sim.rushSide === 1
+              ? { x: WORLD_WIDTH - 180, y: sim.rushWarningY - 24, w: 180, h: 48 }
+              : sim.rushSide === 2
+              ? { x: sim.rushWarningX - 34, y: ROAD_Y_MIN - 6, w: 68, h: 140 }
+              : { x: sim.rushWarningX - 34, y: ROAD_Y_MAX - 70, w: 68, h: 140 };
+            ctx.fillStyle = `rgba(239, 68, 68, ${pulse * 0.38})`;
+            ctx.fillRect(rr.x, rr.y, rr.w, rr.h);
+            ctx.strokeStyle = `rgba(254, 202, 202, ${pulse})`;
+            ctx.lineWidth = 1.5 * TAP;
+            ctx.strokeRect(rr.x, rr.y, rr.w, rr.h);
+          }
+
+          // LAYER 2: Barricade & Y-Sorted 2.5D Entities
+          if (sim.barricadeHp > 0) {
+            renderBarricade(
+              ctx,
+              sim.barricadeX,
+              sim.barricadeHp,
+              sim.maxBarricadeHp,
+              sim.barricadeShake,
+              sim.time
+            );
+          }
+
+          type DrawableItem =
+            | { kind: 'unit'; y: number; data: InternalUnit }
+            | { kind: 'obs'; y: number; data: RenderObstacle }
+            | { kind: 'pickup'; y: number; data: RenderPickup }
+            | { kind: 'bus'; y: number };
+
+          const drawables: DrawableItem[] = [
+            { kind: 'bus', y: sim.busY + 66 },
+            ...sim.units.map((u) => ({ kind: 'unit' as const, y: u.y, data: u })),
+            ...sim.obstacles.map((o) => ({ kind: 'obs' as const, y: o.y, data: o })),
+            ...sim.pickups.map((p) => ({ kind: 'pickup' as const, y: p.y, data: p })),
+          ];
+
+          drawables.sort((a, b) => a.y - b.y);
+
+          drawables.forEach((item) => {
+            if (item.kind === 'bus') {
+              renderArmoredBus(
+                ctx,
+                sim.busX,
+                sim.busY,
+                sim.busHp,
+                sim.maxBusHp,
+                sim.time,
+                sim.billShotTimer,
+                sim.billFiringVisual,
+                liveProgress.spikedBumper,
+                liveProgress.weldedArmor,
+                sim.doorOpenTimer
+              );
+            } else if (item.kind === 'unit') {
+              renderUnitSprite(ctx, item.data, sim.time);
+            } else if (item.kind === 'obs') {
+              renderTacticalObstacle(ctx, item.data, sim.time);
+            } else if (item.kind === 'pickup') {
+              renderDropPickup(ctx, item.data, sim.time);
+            }
+          });
+
+          // Placement preview for an armed Turret / Tesla Coil (follows the pointer on the road)
+          if (sim.placingUnit) {
+            // (the Watchtower card shows both of its towers)
+            const twins = SURVIVOR_CONFIGS[sim.placingUnit].isTower ? [-TOWER_PAIR_OFFSET, TOWER_PAIR_OFFSET] : [0];
+            for (const off of twins) {
+              const spot =
+                sim.placingUnit === 'barricade'
+                  ? placeWall(sim.mouseLogical.x, sim.mouseLogical.y, sim.wallTurn, sim.wallShownFlat)
+                  : { ...clampPlacement(sim.mouseLogical.x + off, sim.mouseLogical.y), flat: false };
+              if (sim.placingUnit === 'barricade') sim.wallShownFlat = spot.flat;
+              renderPlacementGhost(
+                ctx,
+                sim.placingUnit,
+                spot.x,
+                spot.y,
+                SURVIVOR_CONFIGS[sim.placingUnit].attackRange,
+                sim.time,
+                spot.flat
+              );
+            }
+          }
+
+          // LAYER 3: Supersonic Sniper Trails, Shotgun Pellets & Ejected Brass Shells
+          renderTracersAndShells(ctx, sim.tracers, sim.shells);
+          renderLightningArcs(ctx, sim.lightningArcs);
+          renderAcidBlobs(ctx, sim.acidBlobs);
+          renderHeroShots(ctx, sim.heroShots, sim.time);
+
+          // LAYER 4: Foreground Left Military Truck & Oil Drums
+          if (!siege) renderForegroundLeftProps(ctx);
+
+          // LAYER 5: 1/4-Res Additive Dynamic Lightmap + Cinematic Top Vignette
+          renderDynamicLightmap(
+            ctx,
+            mission.biome,
+            sim.time,
+            sim.busX,
+            sim.busY,
+            sim.units,
+            sim.fireZones,
+            sim.obstacles,
+            sim.tracers,
+            sim.lightningArcs,
+            sim.acidPools,
+            WORLD_WIDTH,
+            WORLD_HEIGHT
+          );
+
+          // LAYER 6: Flying Crows, Blood Particles & Crisp Comic Popups ("17? / WACK!")
+          sim.crows.forEach((c) => renderCrow(ctx, c, sim.time));
+
+          sim.particles.forEach((p) => {
+            ctx.fillStyle = p.color;
+            ctx.beginPath();
+            ctx.arc(p.x, p.y - p.z, p.size * 0.62, 0, Math.PI * 2);
+            ctx.fill();
+          });
+
+          sim.floatingTexts.forEach((ft) => {
+            ctx.save();
+            // Zoomed-out SIEGE view: popups are drawn bigger so they stay readable
+            ctx.translate(ft.x, ft.y - ft.z);
+            if (siege) ctx.scale(1.45, 1.45);
+            const tx = 0;
+            const ty = 0;
+            ctx.textAlign = 'center';
+            ctx.lineJoin = 'round';
+
+            if (ft.subText) {
+              ctx.font = '800 11.5px "Chakra Petch", sans-serif';
+              ctx.lineWidth = 2.6;
+              ctx.strokeStyle = '#121014';
+              ctx.strokeText(ft.text, tx, ty - 7);
+              ctx.fillStyle = '#fde047';
+              ctx.fillText(ft.text, tx, ty - 7);
+
+              ctx.font = '800 8px "Chakra Petch", sans-serif';
+              ctx.lineWidth = 2.2;
+              ctx.strokeText(ft.subText, tx, ty + 2);
+              ctx.fillStyle = ft.subText === 'CRIT!' || ft.subText === 'SMASH!' ? '#fb7185' : '#fb923c';
+              ctx.fillText(ft.subText, tx, ty + 2);
+            } else {
+              ctx.font = ft.isComic
+                ? '800 10px "Chakra Petch", sans-serif'
+                : '700 8.5px "Chakra Petch", sans-serif';
+              ctx.lineWidth = 2.4;
+              ctx.strokeStyle = '#121014';
+              ctx.strokeText(ft.text, tx, ty);
+              ctx.fillStyle = ft.color;
+              ctx.fillText(ft.text, tx, ty);
+            }
+            ctx.restore();
+          });
+
+          // SELL TAG: floats above the fixed structure the player tapped (tap the tag to sell it)
+          {
+            const tag = getSellTag();
+            if (tag) {
+              const pulse = 1 + Math.sin(sim.time * 7) * 0.05;
+              ctx.save();
+              ctx.strokeStyle = 'rgba(253, 224, 71, 0.95)';
+              ctx.lineWidth = 1.4;
+              ctx.setLineDash([4, 3]);
+              ctx.lineDashOffset = -sim.time * 14;
+              ctx.beginPath();
+              if (tag.box) ctx.roundRect(tag.box.x, tag.box.y, tag.box.w, tag.box.h, 5);
+              else ctx.ellipse(tag.ax, tag.ay + 1, 18, 7, 0, 0, Math.PI * 2);
+              ctx.stroke();
+              ctx.setLineDash([]);
+
+              ctx.translate(tag.x, tag.y);
+              ctx.scale(pulse * TAP, pulse * TAP);
+              ctx.fillStyle = '#facc15';
+              ctx.beginPath();
+              ctx.moveTo(-4.5, SELL_TAG.h / 2 - 0.5);
+              ctx.lineTo(4.5, SELL_TAG.h / 2 - 0.5);
+              ctx.lineTo(0, SELL_TAG.h / 2 + 5);
+              ctx.closePath();
+              ctx.fill();
+              ctx.fillStyle = 'rgba(24, 20, 12, 0.95)';
+              ctx.strokeStyle = '#facc15';
+              ctx.lineWidth = 1.6;
+              ctx.beginPath();
+              ctx.roundRect(-SELL_TAG.w / 2, -SELL_TAG.h / 2, SELL_TAG.w, SELL_TAG.h, 5);
+              ctx.fill();
+              ctx.stroke();
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'middle';
+              ctx.font = '800 8.5px "Chakra Petch", sans-serif';
+              ctx.fillStyle = '#fde047';
+              ctx.fillText(`💰 VENDER +${tag.refund}`, 0, 0.5);
+              ctx.restore();
+            }
+          }
+        }
         ctx.restore();
 
         // SCREEN-SPACE MINIMAP: the whole battlefield + the visible window (tap to jump)
@@ -6037,10 +6947,24 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
             ctx.fillStyle = '#facc15';
             ctx.fillRect(toMm(heroDot.x) - 1.5, Math.max(mm.y, Math.min(mm.y + mm.h - 3, roadT(heroDot.y) - 1.5)), 3, 3);
           }
-          // Visible camera window
+          // Visible camera window (THIRD PERSON: the wedge the camera looks along)
           ctx.strokeStyle = '#ffffff';
           ctx.lineWidth = 1;
-          {
+          if (thirdPerson) {
+            const half = Math.atan(LOGICAL_WIDTH / 2 / TPS.focal);
+            const L = 420;
+            const ox = toMm(sim.tpFocusX);
+            const oy = roadT(sim.tpFocusY);
+            ctx.beginPath();
+            for (const a of [sim.tpYaw - half, sim.tpYaw + half]) {
+              ctx.moveTo(ox, oy);
+              ctx.lineTo(
+                toMm(sim.tpFocusX + Math.cos(a) * L),
+                roadT(sim.tpFocusY + (Math.sin(a) * L) / DEPTH_W)
+              );
+            }
+            ctx.stroke();
+          } else {
             // Road band actually visible between the top HUD and the deck
             const viewTop = siege
               ? roadT(sim.camY) + 0.5
@@ -6140,10 +7064,11 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
         onPointerDown={handleCanvasPointerDown}
         onPointerUp={handleCanvasPointerUp}
         onPointerCancel={handleCanvasPointerUp}
+        onPointerLeave={handleCanvasPointerLeave}
         onWheel={handleCanvasWheel}
         style={{ touchAction: 'none' }}
         className={`absolute inset-0 w-full h-full object-cover hd-canvas ${
-          draggingItem || placingUnit ? 'cursor-crosshair' : 'cursor-pointer'
+          draggingItem || placingUnit || thirdPerson ? 'cursor-crosshair' : 'cursor-pointer'
         }`}
       />
 
@@ -6357,7 +7282,7 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
           <span className="text-xs">⚠️</span>
           <span className="font-pixel text-[7px] text-yellow-200 tracking-tighter">
             ¡CORREDORES!
-            {rushWarningState.xPct !== null && ` ${['⬅', '➡', '⬆', '⬇'][rushWarningState.side] ?? ''}`}
+            {rushWarningState.xPct !== null && !thirdPerson && ` ${['⬅', '➡', '⬆', '⬇'][rushWarningState.side] ?? ''}`}
           </span>
         </div>
       )}
@@ -6678,7 +7603,20 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       )}
 
       {/* FIRST-SECONDS CONTROLS HINT */}
-      {showControlsHint && battleResult === 'none' && !paused && (
+      {thirdPerson && showControlsHint && battleResult === 'none' && !paused && (
+        <div className="absolute top-[26%] inset-x-0 z-20 flex justify-center pointer-events-none">
+          <div className="px-3 py-1.5 rounded-lg bg-black/75 border border-sky-400/70 text-[10px] font-bold text-sky-100 text-center leading-tight">
+            🎥 <strong>Tercera persona</strong> · mira y disparo automáticos
+            <br />
+            ⌨️ WASD moverse (W + A/D en diagonal) · 🖱️ mueve el ratón para girar la cámara (en los bordes sigue girando) · clic: dispara ahí
+            <br />
+            🧱 Estructuras: salen delante del héroe · F / Enter (o su carta otra vez) para colocarlas
+            <br />
+            📱 Izquierda: moverse · derecha: arrastra para girar la cámara
+          </div>
+        </div>
+      )}
+      {!thirdPerson && showControlsHint && battleResult === 'none' && !paused && (
         <div className="absolute top-[26%] inset-x-0 z-20 flex justify-between px-[16%] pointer-events-none">
           <div className="px-2.5 py-1.5 rounded-lg bg-black/70 border border-yellow-400/70 text-[10px] font-bold text-yellow-100 text-center leading-tight">
             🕹️ {siege ? 'Arrastra aquí para moverte' : 'Mantén aquí'}
@@ -6696,10 +7634,27 @@ export const BattleArena: React.FC<BattleArenaProps> = ({
       {/* PLACEMENT MODE BANNER (Turret / Tesla Coil) */}
       {placingUnit && (
         <div className="absolute top-12 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1 rounded-md bg-zinc-950/95 border-2 border-cyan-300 text-[10px] font-bold text-cyan-100 shadow-xl">
-          <span>
-            📍 Toca (o mantén y arrastra) dónde instalar la{' '}
-            <strong>{SURVIVOR_CONFIGS[placingUnit].name}</strong>
-          </span>
+          {thirdPerson ? (
+            <span>
+              📍 Muévete y gira la cámara: la <strong>{SURVIVOR_CONFIGS[placingUnit].name}</strong> va delante del
+              héroe
+            </span>
+          ) : (
+            <span>
+              📍 Toca (o mantén y arrastra) dónde instalar la{' '}
+              <strong>{SURVIVOR_CONFIGS[placingUnit].name}</strong>
+            </span>
+          )}
+          {thirdPerson && (
+            <button
+              type="button"
+              onClick={tpsConfirmPlacement}
+              className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-extrabold cursor-pointer whitespace-nowrap"
+              title="Colocarla aquí [F] / [Enter] (o pulsa otra vez su carta)"
+            >
+              ✅ Colocar [F]
+            </button>
+          )}
           {siege && placingUnit === 'barricade' && (
             <button
               type="button"

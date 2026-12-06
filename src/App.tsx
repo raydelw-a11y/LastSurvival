@@ -23,7 +23,7 @@ import { ContinuePrompt } from './components/ContinuePrompt';
 import { useCloudSync } from './sync/useCloudSync';
 import { Smartphone } from 'lucide-react';
 
-const FALLBACK_TIMESTAMP = '8:38 PM - 12/05/2026';
+const FALLBACK_TIMESTAMP = '9:10 PM - 12/05/2026';
 export const BUILD_TS =
   typeof __BUILD_TIMESTAMP__ !== 'undefined' ? __BUILD_TIMESTAMP__ : FALLBACK_TIMESTAMP;
 const CURRENT_BUILD_ID = typeof __BUILD_ID__ !== 'undefined' ? __BUILD_ID__ : '';
@@ -242,6 +242,7 @@ export function App() {
   // SIEGE layout for the battle in progress (bus in the middle of a bigger map, enemies all around).
   // It combines with normal, ULTRA and FORTRESS and keeps its own records.
   const [activeSiege, setActiveSiege] = useState<boolean>(false);
+  const [activeThirdPerson, setActiveThirdPerson] = useState<boolean>(false);
   const activeSiegeRef = useRef(false);
   // After a silent auto-update reload from the map, don't nag with the continue prompt again.
   const [continueDismissed, setContinueDismissed] = useState<boolean>(() => {
@@ -450,7 +451,10 @@ export function App() {
   }, []);
 
   const handleLaunchMission = useCallback(
-    (mission: MissionNode, ultra = false, fortress = false, siege = false) => {
+    (mission: MissionNode, ultra = false, fortress = false, siege = false, thirdPerson = false) => {
+    // Third person is played on the 360° map, with its rules and records
+    if (thirdPerson) siege = true;
+    setActiveThirdPerson(thirdPerson);
     activeUltraRef.current = ultra && !fortress;
     setActiveUltra(ultra && !fortress);
     setActiveFortress(fortress);
@@ -762,6 +766,7 @@ export function App() {
           ultra={activeUltra}
           fortress={activeFortress}
           siege={activeSiege}
+          thirdPerson={activeThirdPerson}
           progress={progress}
           isPortrait={isPortrait}
           onVictory={handleVictory}

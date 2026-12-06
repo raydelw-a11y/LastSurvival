@@ -419,7 +419,7 @@ function bakeSiegeGround(ctx: CanvasRenderingContext2D, biome: BiomeType, seed: 
   fade(0, H, 0, H - 96, 0, H - 96, W, 96);
 }
 
-function getBakedBiomeCanvas(biome: BiomeType, seed: number, field: FieldGeom = NORMAL_FIELD): HTMLCanvasElement {
+export function getBakedBiomeCanvas(biome: BiomeType, seed: number, field: FieldGeom = NORMAL_FIELD): HTMLCanvasElement {
   const key = `${biome}_${seed}_${field.siege ? 'siege' : 'road'}`;
   const existing = bakedBiomeCache.get(key);
   if (existing) return existing;
